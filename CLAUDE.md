@@ -1,0 +1,98 @@
+# CLAUDE.md — Backend (API / Orchestration)
+
+> Business-logic and API layer for the personalized AI content product.
+> Sits between the **frontend** (Next.js) and the **GPU/inference** service.
+> Owns generation orchestration, job coordination, and any server-side secrets.
+
+## Stack `[ASSUMPTION]`
+
+- **Language**: Python `[ASSUMPTION — defaulting to Python; switch to Node/TS if you want one language across front+back]`
+- **Framework**: FastAPI `[ASSUMPTION]`
+- **DB / Auth / Storage**: Supabase (Postgres) — shared with frontend
+- **Inference**: calls the GPU repo's vLLM server over HTTP (OpenAI-compatible API)
+- **Package mgmt**: `uv` or `pip` + `venv` `[ASSUMPTION]`
+
+> If any of the above is wrong, correct it here first — every session reads this file.
+
+## Responsibilities (what this repo owns)
+
+- **Generation orchestration**: receive a request from the frontend, look up which per-user
+  LoRA adapter to use, call the vLLM server with that adapter, post-process, return result.
+- **Training/job coordination**: kick off LoRA training jobs on the GPU server, track status,
+  handle the "base-model upgrade → retrain from paired dataset" flow.
+- **Server-side secrets**: the Supabase **service-role key** lives here, never in the frontend.
+- **Data ownership**: the per-user **paired dataset** (neutral → user-voice samples) is the
+  durable asset. Persist and protect it — adapters are disposable, datasets are not.
+
+## Suggested layout `[ASSUMPTION]`
+
+```
+app/
+  main.py            FastAPI entrypoint
+  api/               Route handlers (generation, training, user, health)
+  core/              Config, settings, env validation
+  services/
+    inference.py     Client for the GPU vLLM server (adapter selection, requests)
+    training.py      LoRA job orchestration against the GPU server
+    supabase.py      Server-side Supabase client (service-role)
+  models/            Pydantic request/response schemas
+  data/              Paired-dataset access + persistence helpers
+tests/
+```
+
+## Architecture rules
+
+- **Separation of concerns**: the *offline data-synthesis pipeline* and the *live inference
+  chain* are different worlds. Strong closed-source APIs (e.g. GPT) may be used **offline** to
+  synthesize paired training data, then must be **fully removed from the live inference path**.
+  Do not let a closed API leak into runtime generation.
+- The live inference chain is: backend → self-hosted vLLM (base model + per-user LoRA). Nothing
+  else in the hot path.
+- **Per-user LoRA, not full fine-tune**: each user gets a LoRA adapter trained on a few hundred
+  paired samples. Full fine-tuning a 7B from one person's corpus is infeasible — don't propose it.
+- **Don't add a post-processing "style rewriter" model.** A secondary small model that rewrites
+  output reintroduces the exact homogenization problem the product exists to solve.
+- vLLM serves one base model and **hot-swaps LoRA adapters per request** (multi-LoRA). The
+  backend's job is to pass the right adapter id, not to spin up a model per user.
+
+## Environment variables `[ASSUMPTION]`
+
+```bash
+SUPABASE_URL=
+SUPABASE_SERVICE_ROLE_KEY=     # server-side ONLY — never ships to frontend
+VLLM_BASE_URL=                 # URL of the GPU vLLM server
+VLLM_API_KEY=                  # if the inference server is auth-gated
+```
+
+- The service-role key is secret. Never log it, never return it, never expose it to a client.
+- Keep dev/preview/prod pointing at the correct Supabase + GPU endpoints — never cross prod
+  with a dev model server.
+
+## Commands `[ASSUMPTION]`
+
+```bash
+uvicorn app.main:app --reload      # local dev
+pytest                             # tests
+ruff check .                       # lint  [ASSUMPTION]
+mypy app                           # typecheck  [ASSUMPTION]
+```
+
+## Key operational risk (carry this context)
+
+Base-model upgrades periodically **invalidate existing per-user LoRAs** (adapters are
+base-model-specific). Mitigation, already decided: **retain each user's paired dataset as the
+durable asset**, so a new base only needs retraining compute, not new data collection. Any code
+touching adapters/datasets should respect this — never treat the adapter as the source of truth.
+
+## What this repo does NOT do
+
+- No UI. That's the frontend repo.
+- No model weights, no GPU code, no vLLM server process, no training loop internals — it
+  *calls* the GPU repo, it doesn't *contain* it.
+
+## `[ASSUMPTION]` summary — confirm or correct
+
+1. Language/framework = Python + FastAPI.
+2. Supabase = Auth + DB + Storage; backend holds the service-role key and orchestrates generation.
+3. Frontend talks to Supabase directly for auth + light data; backend handles generation/training.
+4. Inference reached via HTTP to the GPU repo's vLLM (OpenAI-compatible) server.
