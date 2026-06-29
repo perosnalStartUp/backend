@@ -1,0 +1,73 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+
+    env:
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER }}
+      EC2_APP_DIR: ${{ secrets.EC2_APP_DIR }}
+      EC2_SYSTEMD_SERVICE: ${{ secrets.EC2_SYSTEMD_SERVICE }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy, migrate, and restart
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" \
+            "APP_DIR='$EC2_APP_DIR' SERVICE='$EC2_SYSTEMD_SERVICE' BRANCH='$GITHUB_REF_NAME' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          cd "$APP_DIR"
+
+          git fetch origin "$BRANCH"
+          git checkout "$BRANCH"
+          git pull --ff-only origin "$BRANCH"
+
+          if [[ -f /opt/anaconda3/etc/profile.d/conda.sh ]]; then
+            source /opt/anaconda3/etc/profile.d/conda.sh
+            conda activate appDev
+          elif [[ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]]; then
+            source "$HOME/anaconda3/etc/profile.d/conda.sh"
+            conda activate appDev
+          elif [[ -d .venv ]]; then
+            source .venv/bin/activate
+          else
+            python3 -m venv .venv
+            source .venv/bin/activate
+          fi
+
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+          if [[ -f .env ]]; then
+            set -a
+            source .env
+            set +a
+          fi
+
+          scripts/migrate.sh
+
+          if [[ -n "${SERVICE:-}" ]]; then
+            sudo systemctl restart "$SERVICE"
+          fi
+          REMOTE

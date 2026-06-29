@@ -9,6 +9,7 @@
 - **Language**: Python `[ASSUMPTION — defaulting to Python; switch to Node/TS if you want one language across front+back]`
 - **Framework**: FastAPI `[ASSUMPTION]`
 - **DB / Auth / Storage**: Supabase (Postgres) — shared with frontend
+- **DB migrations**: Alembic migrations are versioned in git and applied during deployment
 - **Inference**: calls the GPU repo's vLLM server over HTTP (OpenAI-compatible API)
 - **Package mgmt**: `uv` or `pip` + `venv` `[ASSUMPTION]`
 
@@ -20,6 +21,11 @@
   LoRA adapter to use, call the vLLM server with that adapter, post-process, return result.
 - **Training/job coordination**: kick off LoRA training jobs on the GPU server, track status,
   handle the "base-model upgrade → retrain from paired dataset" flow.
+- **Training prompt packaging/upload**: render the base-model-specific training prompt/dataset
+  package and upload it to the GPU service before starting training.
+- **Chat agent orchestration**: each chat has its own runtime agent prompt, memory policy, model,
+  style profile, and style version; the selected chat base model must match the style version's
+  training base model.
 - **Server-side secrets**: the Supabase **service-role key** lives here, never in the frontend.
 - **Data ownership**: the per-user **paired dataset** (neutral → user-voice samples) is the
   durable asset. Persist and protect it — adapters are disposable, datasets are not.
@@ -54,12 +60,16 @@ tests/
   output reintroduces the exact homogenization problem the product exists to solve.
 - vLLM serves one base model and **hot-swaps LoRA adapters per request** (multi-LoRA). The
   backend's job is to pass the right adapter id, not to spin up a model per user.
+- Runtime generation is an agent-style chat orchestration step: build the chat-specific system /
+  developer prompt, attach memory, select the matching base model + LoRA adapter, then call vLLM.
+- Never attach a style version trained for one base model to a chat using another base model.
 
 ## Environment variables `[ASSUMPTION]`
 
 ```bash
 SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=     # server-side ONLY — never ships to frontend
+DATABASE_URL=                  # PostgreSQL URL for Alembic/SQLAlchemy migrations
 VLLM_BASE_URL=                 # URL of the GPU vLLM server
 VLLM_API_KEY=                  # if the inference server is auth-gated
 ```
@@ -72,10 +82,22 @@ VLLM_API_KEY=                  # if the inference server is auth-gated
 
 ```bash
 uvicorn app.main:app --reload      # local dev
+scripts/new_migration.sh "message" # create Alembic migration after ORM schema changes
+scripts/migrate.sh                 # apply Alembic migrations
 pytest                             # tests
 ruff check .                       # lint  [ASSUMPTION]
 mypy app                           # typecheck  [ASSUMPTION]
 ```
+
+## Database migration rule
+
+Schema changes must go through Alembic. Local development should generate a migration under
+`alembic/versions/` and commit it with the ORM model change. Deployment must run
+`alembic upgrade head` against the EC2/cloud database before restarting the backend service.
+Do not manually edit production schema outside migrations.
+
+The current database design source is `routeMap/DATABASE_SCHEMA.md`; implemented ORM models live
+in `app/db/models/core.py`.
 
 ## Key operational risk (carry this context)
 

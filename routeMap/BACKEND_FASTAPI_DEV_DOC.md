@@ -21,6 +21,7 @@ Date: 2026-06-18
 相关 API 分析见：
 
 - [API_DESIGN_PR.md](/Users/eric/Documents/starUp/personal_lora/webPage/project/API_DESIGN_PR.md)
+- [DATABASE_SCHEMA.md](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DATABASE_SCHEMA.md)
 
 ---
 
@@ -286,6 +287,16 @@ backend 行为建议：
 ---
 
 ## 7. 数据模型建议
+
+> 2026-06-18 update: 根据当前 frontend `/Users/eric/Documents/starUp/personal_lora/webPage/project`
+> 的 `types/` 和 `lib/api/` 重新对齐后，数据库 schema 已落到 SQLAlchemy model 和
+> Alembic migration。以 `routeMap/DATABASE_SCHEMA.md` 和 `app/db/models/core.py`
+> 为准；本节保留为解释性说明。
+>
+> 重要修订：backend 不只是保存训练 job 状态。backend 还负责把 source/paired dataset
+> 渲染成 base-model-specific training prompt/package 并上传到 GPU service；runtime
+> generation 也不是裸 completion，而是每个 chat 挂载独特 agent prompt + memory policy，
+> 并强制匹配 style version 的训练 base model。
 
 ## 7.1 users
 
