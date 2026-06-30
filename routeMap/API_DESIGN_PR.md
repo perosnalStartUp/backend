@@ -10,6 +10,7 @@ This document is based on:
 - `routeMap/main-page.md`
 - `routeMap/StylePageDesign.md`
 - `routeMap/setting.md`
+- `routeMap/DATABASE_SCHEMA.md` final 10-table MVP schema
 - implementation under `project/`
 
 Goal:

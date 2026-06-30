@@ -1,4 +1,4 @@
-# AGENTS.md — Backend (API / Orchestration)
+# Backend Context
 
 > Business-logic and API layer for the personalized AI content product.
 > Sits between the **frontend** (Next.js) and the **GPU/inference** service.
@@ -32,7 +32,7 @@
 
 ## Suggested layout `[ASSUMPTION]`
 
-```
+```text
 app/
   main.py            FastAPI entrypoint
   api/               Route handlers (generation, training, user, health)

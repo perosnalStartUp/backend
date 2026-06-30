@@ -1,13 +1,31 @@
 # Backend Database Schema
 
-Date: 2026-06-29
+Date: 2026-06-30
 
-This document records the current MVP database design decision. The visual design reference is:
+This document records the final MVP database design. The visual design reference is:
 
 - [DB_design/mvp_database_design.png](DB_design/mvp_database_design.png)
 - [DB_design/sql/README.md](DB_design/sql/README.md)
 
-## 1. MVP Design Decision
+This design has exactly 10 product tables:
+
+```text
+user_profile
+work_space_sets
+voice_lora_sets
+models
+loras
+sourceFiles_list
+sourceFiles
+training
+chats/session
+messages
+```
+
+If ORM models, Alembic migrations, or API implementation disagree with this document, treat this
+document and the PNG design as authoritative for the MVP.
+
+## 1. Final MVP Design Decision
 
 The backend schema should stay lightweight for the current startup phase. The goal is to support:
 
@@ -298,9 +316,9 @@ Notes:
 - No separate `outputs` table is needed for MVP.
 - Markdown download is a frontend behavior using the current markdown view content.
 
-## 3. Removed / Deferred Tables
+## 3. Explicitly Excluded / Deferred Tables
 
-Do not implement these for MVP unless the product requirement changes:
+Do not implement these in the MVP schema:
 
 ```text
 paired_dataset_items

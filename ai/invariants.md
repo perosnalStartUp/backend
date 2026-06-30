@@ -1,0 +1,39 @@
+# Invariants
+
+These rules cannot be overridden by convenience, "temporary fixes," or test code.
+If a change would violate one of these, stop and ask instead of finding a workaround.
+
+## Inference Chain Boundary
+
+- Closed-source APIs (e.g. GPT) are allowed ONLY in the offline data-synthesis
+  pipeline that generates paired training data.
+- The live inference chain (user request -> LoRA inference -> response) must
+  never call a closed-source API — not as a fallback, not for testing, not
+  "just for now."
+- If a change would put a closed-source API call anywhere on the request path,
+  stop and flag it. Do not add a fallback yourself.
+
+## Data Asset Boundary
+
+- Per-user paired datasets are the durable asset. LoRA adapters are disposable
+  and regenerable from that data.
+- Any retraining, cleanup, or migration code must never delete or overwrite
+  raw paired datasets — only read from them to produce a new adapter.
+- Base-model upgrades invalidating old adapters is expected behavior, not a
+  bug. Do not add compatibility shims to keep old adapters working across
+  base-model versions.
+
+## API Contract
+
+- All API response fields use camelCase across frontend, backend, and GPU
+  server.
+- Before renaming or restructuring any existing field, check whether it's
+  part of the contract defined in API.md.
+
+## Uncertainty
+
+- Never invent or estimate numbers for VRAM capacity, KV cache budget, or
+  concurrent-user limits. Derive them from the formulas in capacity-math.md,
+  or mark unverified numbers explicitly as `[ASSUMPTION]` with the reasoning.
+- If requirements are ambiguous, stop and ask. Do not pick a "reasonable"
+  implementation and proceed silently.

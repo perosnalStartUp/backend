@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    app_name: str = "personal-lora-backend"
+    app_env: str = "dev"
+    api_v1_prefix: str = "/api/v1"
+
+    database_url: str = Field(
+        default="postgresql+asyncpg://postgres:postgres@localhost:5432/personal_lora",
+    )
+
+    frontend_origin: str = "http://localhost:3000"
+    cors_allowed_origins: str | None = None
+
+    supabase_url: str | None = None
+    supabase_service_role_key: str | None = None
+    vllm_base_url: str | None = None
+    vllm_api_key: str | None = None
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        allowed_prefixes = ("postgresql+asyncpg://", "postgresql://", "postgres://")
+        if not value.startswith(allowed_prefixes):
+            raise ValueError("DATABASE_URL must be a PostgreSQL URL.")
+        if value.startswith("postgres://"):
+            return value.replace("postgres://", "postgresql+asyncpg://", 1)
+        if value.startswith("postgresql://"):
+            return value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return value
+
+    @property
+    def cors_origins(self) -> list[str]:
+        if self.cors_allowed_origins:
+            return [
+                origin.strip()
+                for origin in self.cors_allowed_origins.split(",")
+                if origin.strip()
+            ]
+        return [self.frontend_origin]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

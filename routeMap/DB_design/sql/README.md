@@ -1,8 +1,12 @@
-# MVP Database SQL
+# Final MVP Database SQL
 
 Date: 2026-06-30
 
-These files define the lightweight MVP schema from `routeMap/DATABASE_SCHEMA.md`.
+These files define the final 10-table MVP schema from `routeMap/DATABASE_SCHEMA.md` and
+`routeMap/DB_design/mvp_database_design.png`.
+
+If generated ORM models or Alembic migrations disagree with these SQL drafts, fix the code to match
+the 10-table design rather than expanding the MVP schema.
 
 Run order:
 
@@ -31,5 +35,5 @@ MVP exclusions:
 - No `outputs`; generated markdown is stored in `messages.content`.
 - No `training_prompt_artifacts`.
 - No `chat_agent_prompts`.
+- No `chat_summaries`; `chats.summary_text` is the MVP summary field.
 - No subscription normalization tables.
-

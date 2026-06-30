@@ -284,11 +284,12 @@ backend 行为建议：
 
 ## 7. 数据模型建议
 
-> 2026-06-29 update: MVP schema 已收敛到轻量设计，参考
+> 2026-06-30 update: MVP schema 已收敛为最终 10-table 设计，参考
 > [DATABASE_SCHEMA.md](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DATABASE_SCHEMA.md)
 > 和 [DB_design/mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DB_design/mvp_database_design.png)。
 >
 > 当前产品取舍：上传文件是临时训练输入，训练流程结束后可以删除文件内容；数据库只保留 LoRA info 页面需要的轻量文件列表。MVP 不保存 `paired_dataset_items`，也不建 `outputs` 表。
+> 如果当前 ORM/Alembic 与这 10 张表不一致，后续 PR0 应以本文档和 PNG 为准修正 ORM/Alembic。
 
 ## 7.1 `user_profile`
 
