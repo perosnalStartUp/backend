@@ -1,203 +1,356 @@
 # Backend Database Schema
 
-Date: 2026-06-18
+Date: 2026-06-29
 
-## 1. 前端对齐结论
+This document records the current MVP database design decision. The visual design reference is:
 
-前端已基本完成，真实需要 backend 支撑的对象分成四组：
+- [DB_design/mvp_database_design.png](DB_design/mvp_database_design.png)
+- [DB_design/sql/README.md](DB_design/sql/README.md)
 
-- `/app`: account settings、projects、chats、generation outputs。
-- `/style`: base models、style profiles、style versions、source files、training jobs。
-- auth: 当前前端保留 backend `/login` `/register`，也保留 Supabase 直连方案。
-- durable training data: raw source files 不是最终资产，paired dataset 才是可跨 base model 重训的 durable asset。
-- GPU training handoff: backend 要把 paired dataset 渲染成 base-model-specific training prompt/package，并上传给 GPU service。
-- chat agent: 每个 chat 都有自己的 runtime agent prompt；chat 使用的 base model 必须和 style version 训练时的 base model 一致。
+## 1. MVP Design Decision
 
-因此数据库按 Supabase Auth + app-owned business tables 设计：
+The backend schema should stay lightweight for the current startup phase. The goal is to support:
 
-- `profiles.id` 对应 Supabase `auth.users.id`。
-- migration 不强制 FK 到 `auth.users`，避免本地普通 Postgres 无 `auth` schema 时无法开发。
-- 业务表全部有 `user_id`，backend 必须用当前登录用户过滤。
+- account/profile settings;
+- workspaces/projects;
+- chat sessions and message history;
+- base model catalog;
+- user voice/LoRA sets;
+- LoRA version records;
+- temporary source file uploads for training;
+- GPU training job status.
 
-## 2. Migration 状态
+The current product decision is:
 
-已落地：
+- uploaded source files are training inputs, not durable product assets;
+- after a training flow completes, source file content may be deleted;
+- the database may keep lightweight file-list records needed by the LoRA info UI;
+- no `paired_dataset_items` table is required for MVP;
+- no `outputs` table is required for MVP because markdown download is handled by the frontend from the current message/output view;
+- base model changes or source updates create a new LoRA version, for example `LoRA A V1 -> LoRA A V2`.
 
-- ORM models: `app/db/models/core.py`
-- migration: `alembic/versions/20260618_0002_core_product_schema.py`
+This differs from the earlier heavier design, which assumed durable paired datasets and automatic retraining without requiring users to re-upload source files.
 
-执行：
+## 2. Core Tables
 
-```bash
-conda activate appDev
-set -a && source .env && set +a
-scripts/migrate.sh
+### 2.1 `user_profile`
+
+App-level user profile.
+
+Suggested fields:
+
+```text
+uuid
+name
+email
+password_hash nullable
+plan
+create_time
+update_time
 ```
 
-## 3. 表分组
+Notes:
 
-### 3.1 Account / Billing
+- If Supabase Auth is used, do not store passwords here.
+- If backend owns auth, store only `password_hash`, never plaintext passwords.
+- `user_profile 1:n work_space_sets`.
+- `user_profile 1:n voice_lora_sets`.
 
-`profiles`
+### 2.2 `work_space_sets`
 
-- Supabase user 的 app profile。
-- 字段：`id`, `email`, `display_name`, `avatar_url`, timestamps。
+Workspace/project grouping for chats.
 
-`subscription_plans`
+Suggested fields:
 
-- 对应前端 `free/light/heavy`。
-- 当前 seed: `free` available, `light/heavy` disabled with `Coming soon`。
+```text
+uid_workspace
+uuid FK
+workspace_name
+desc
+create_time
+```
 
-`user_subscriptions`
+Relationship:
 
-- 单用户当前 plan。
-- 前端 `GET /account/settings` 可从这里组装 `currentPlan` 和 `plans`。
+```text
+user_profile 1:n work_space_sets
+work_space_sets 1:n chats/session
+```
 
-### 3.2 Model Catalog
+### 2.3 `voice_lora_sets`
 
-`base_models`
+User-visible voice/style container. One user can own multiple voice/style sets.
 
-- 统一 `/app` 和 `/style` 的模型目录。
-- 当前 seed: `qwen7b-v1`, `qwen7b-v2`, `qwen8b-v1`。
-- 为兼容当前 `/app` mock dropdown，也临时 seed `standard`, `creative`, `precise`，它们是 workspace preset aliases，`provider_model_id` 指向真实可服务模型。
-- 前端 `/app` 现在 mock 的 `standard/creative/precise` 应后续替换为这个 catalog，避免两套模型语义。
+Suggested fields:
 
-### 3.3 Workspace
+```text
+uid_set
+uuid FK
+set_name
+set_status
+```
 
-`projects`
+Relationship:
 
-- 对应前端 `Project`。
-- 字段映射：`default_base_model_id -> baseModelId`, `default_style_profile_id -> styleProfileId`。
+```text
+user_profile 1:n voice_lora_sets
+voice_lora_sets 1:n loras
+```
 
-`chats`
+### 2.4 `models`
 
-- 对应前端 `Chat`。
-- chat 可以属于 project，也可以独立存在。
-- 生成时 chat 配置优先，其次 project 默认配置。
+Base model catalog used by generation and training.
 
-`messages`
+Suggested fields:
 
-- chat memory 的事实来源。
-- 生成请求应先写 user message，再写 assistant message。
+```text
+uid_model
+model_name
+max_content
+max_output
+```
 
-`chat_summaries`
+Relationship:
 
-- 长对话压缩记忆。
-- 不一定直接返回前端，但 generation service 需要。
+```text
+models 1:n loras
+chats/session n:1 models
+```
 
-`outputs`
+Notes:
 
-- 文档草稿。
-- 前端当前 `POST /outputs { id }` 只有在 `/generate` 已经持久化 output 时才成立。
-- 推荐 contract: `POST /generate` 创建 `outputs` 记录，`POST /outputs` 只把 `is_saved=true`。
+- Business logic should use `uid_model` / `uid_base_model` as the durable reference.
+- `base_model_name` in other tables should be treated as display-only duplication if kept.
 
-### 3.4 Style / Training
+### 2.5 `loras`
 
-`style_profiles`
+User-visible LoRA version record. A row can represent a LoRA version that is training, failed, or ready.
 
-- 对应前端 `StyleProfile`。
-- `active_version_id` 表示当前用于生成的 version。
-- `slug` 用于兼容当前 `/app` mock dropdown 的 `default/warm/direct`，backend 可把这些 keys 映射到用户自己的 profile UUID。
-- 当前 `/app` mock dropdown 仍有 `default/warm/direct`。这些不应该作为全局 LoRA 共享给所有用户；backend 应在用户 onboarding 时为每个用户创建 default style rows，或让 frontend 改为读取 `/styles`。
+Suggested fields:
 
-`style_versions`
+```text
+uid_lora
+uid_set FK
+base_model_name
+uid_base_model FK
+version
+lora_name
+lora_status
+desc
+save_path
+create_time
+update_time
+```
 
-- 对应前端 `PromptLayerVersion`。
-- 保存 `generated_version`, `short_description`, `status`, `constraints`, `remarks`, `adapter_id`。
-- `adapter_id` 是 disposable runtime asset，不是 source of truth。
+Relationship:
 
-`source_files`
+```text
+voice_lora_sets 1:n loras
+models 1:n loras
+loras 1:1 sourceFiles_list
+loras 1:0/1 training
+chats/session n:1 loras
+```
 
-- 用户上传训练材料的文件记录。
-- 保存 storage pointer、size、fingerprint、word/token count、processing status。
-- 前端当前只发送 metadata，不足以训练；backend API 需要支持真实文件上传或 presigned upload。
+Notes:
 
-`style_version_sources`
+- `lora_status` should cover at least `training`, `succeed`, and `error`.
+- A failed or still-training LoRA row may exist so the frontend can show status and the associated file list in the LoRA info view.
+- `save_path` points to the trained adapter artifact when training succeeds.
+- The SQL implementation represents the LoRA/file-list 1:1 relation with `source_file_lists.lora_id`, not a duplicate `loras.uid_file_list`, to avoid circular foreign keys.
 
-- version 和 source files 多对多。
-- 一个 source file 可被多个 version 复用。
+### 2.6 `sourceFiles_list`
 
-`training_jobs`
+A file batch attached to a LoRA version for frontend display and training traceability.
 
-- 训练任务记录。
-- 对应前端 `trainingJobId` 和 cancel action。
-- 保存 GPU job id、状态、错误、metrics。
-- 通过 `training_prompt_artifact_id` 关联 backend 上传给 GPU 的 prompt/package。
+Suggested fields:
 
-`training_prompt_artifacts`
+```text
+uid_file_list
+uid_lora FK
+upload_time
+counts
+```
 
-- backend 渲染并上传给 GPU service 的训练 prompt/package 记录。
-- 保存 `prompt_format`, `rendered_prompt`, `prompt_manifest`, `dataset_storage_uri`, `content_hash`, `gpu_upload_id`, `status`。
-- 通过 composite FK 约束 `(style_version_id, base_model_id)` 必须匹配 `style_versions`。
-- 这是“给 GPU 训练服务上传什么”的审计记录，不是 runtime generation prompt。
+Relationship:
 
-`paired_dataset_items`
+```text
+loras 1:1 sourceFiles_list
+sourceFiles_list 1:n sourceFiles
+```
 
-- 产品最重要的 durable asset。
-- 保存 `neutral_text -> target_text` 训练样本。
-- base model 升级后，用这些 rows 重新训练新 LoRA，而不是重新向用户收集数据。
+Notes:
 
-### 3.5 Chat Agent Runtime
+- This is intentionally attached to `loras` because the frontend LoRA info page needs to show which files were used for that LoRA version.
+- It should not be treated as a durable training dataset.
 
-`chat_agent_prompts`
+### 2.7 `sourceFiles`
 
-- 每个 chat 挂载一条独特 agent prompt。
-- 保存 `system_prompt`, `developer_prompt`, `prompt_variables`, `memory_policy`, `tool_policy`, `prompt_hash`。
-- 通过 `chat_id` unique 保证当前 MVP 每个 chat 一个 active prompt；未来如果要 prompt history，可以拆 `revision`。
-- 通过 composite FK 约束 `(style_version_id, base_model_id)`，保证 chat runtime base model 和 LoRA/style version 的训练 base model 一致。
+Per-file records for a LoRA's uploaded training batch.
 
-## 4. Core Flow
+Suggested fields:
 
-### 4.1 Create Style
+```text
+uid_file
+uid_file_list FK
+file_name
+file_path_local
+file_path_server
+file_size
+upload_time
+files
+```
 
-1. frontend 提交 style name、base model、constraints、remarks 和 source files。
-2. backend 写 `style_profiles`。
-3. backend 写 first `style_versions`，默认 `generated_version=V1`, `status=pending`。
-4. backend 保存文件到 object storage，写 `source_files`。
-5. backend 建立 `style_version_sources`。
-6. offline pipeline 从 sources 生成 `paired_dataset_items`。
-7. backend 根据 `base_model_id` 和 paired dataset 渲染训练 prompt/package。
-8. backend 写 `training_prompt_artifacts` 并把 package 上传给 GPU service。
-9. backend 创建 `training_jobs` 并通知 GPU service 使用该 artifact 开始训练。
-10. job 成功后更新 `style_versions.status=ready` 和 `adapter_id`。
+Notes:
+
+- File contents are temporary and may be deleted after the training flow completes.
+- The table exists to support upload/training flow and the LoRA info UI, not long-term retraining.
+- If file paths are deleted after training, application code must not assume `file_path_local` or `file_path_server` remains downloadable.
+
+### 2.8 `training`
+
+GPU training job status record.
+
+Suggested fields:
+
+```text
+uid_training
+uid_lora FK
+uid_model FK
+gpu_job
+training_log_path
+create_time
+end_time
+training_cost
+status
+```
+
+Status values:
+
+```text
+succeed
+training
+error
+```
+
+Relationship:
+
+```text
+loras 1:0/1 training
+models 1:n training
+```
+
+Notes:
+
+- Frontend only needs training status from this table.
+- A training failure can leave the LoRA row in `lora_status=error`.
+- Retry can reuse still-available temporary files during the same flow; after file deletion, a new training/version flow requires re-upload.
+
+### 2.9 `chats/session`
+
+Chat session configuration.
+
+Suggested fields:
+
+```text
+uid_chat
+uid_workspace FK
+title
+uid_model FK
+uid_lora FK
+summary_text
+create_time
+```
+
+Relationship:
+
+```text
+work_space_sets 1:n chats/session
+models 1:n chats/session
+loras 1:n chats/session
+chats/session 1:n messages
+```
+
+Notes:
+
+- Generation should use the chat's selected `uid_model` and `uid_lora`.
+- Backend should validate that the selected LoRA was trained for the selected base model.
+
+### 2.10 `messages`
+
+Chat history and generated markdown content.
+
+Suggested fields:
+
+```text
+id_message PK auto-growth
+uid_session FK
+seq
+role
+content
+token_count
+create_time
+```
+
+Notes:
+
+- The generated assistant content lives here.
+- No separate `outputs` table is needed for MVP.
+- Markdown download is a frontend behavior using the current markdown view content.
+
+## 3. Removed / Deferred Tables
+
+Do not implement these for MVP unless the product requirement changes:
+
+```text
+paired_dataset_items
+outputs
+training_prompt_artifacts
+chat_agent_prompts
+chat_summaries
+subscription_plans
+user_subscriptions
+```
+
+Rationale:
+
+- `paired_dataset_items` is only needed if the product promises retraining after deleting source files without asking the user to upload again.
+- `outputs` is unnecessary while generated markdown is stored as assistant messages and downloaded client-side.
+- prompt artifacts, separate chat prompt history, summaries, and subscription plan normalization are later-stage scaling concerns.
+
+## 4. Core Flows
+
+### 4.1 Create / Train LoRA
+
+1. User creates or selects a `voice_lora_sets` row.
+2. Backend creates a `loras` row with the target `uid_base_model`, version, and `lora_status=training`.
+3. Backend creates `sourceFiles_list` and `sourceFiles` records for the uploaded files.
+4. Backend uploads temporary file content to the training process or temporary storage.
+5. Backend creates a `training` row and sends the job to the GPU service.
+6. On success, backend updates `loras.lora_status=succeed` and `loras.save_path`.
+7. On failure, backend updates `loras.lora_status=error` and `training.status=error`.
+8. Source file content may be deleted after the training flow completes.
 
 ### 4.2 Generate
 
-1. frontend 调 `POST /generate`，当前只传 `prompt/chatId`。
-2. backend 读取 `chat_agent_prompts`，拿到该 chat 独有的 system/developer prompt、memory/tool policy。
-3. backend 根据 chat/project 找到 `base_model_id`, `style_profile_id`, active `style_version_id`。
-4. DB composite FK 保证 chat base model 和 style version training base model 一致。
-5. backend 读取 `style_versions.adapter_id`。
-6. backend 拼装 agent prompt + chat memory + user input，调用 vLLM multi-LoRA endpoint。
-7. backend 写 `messages` 和 `outputs`。
-8. 返回前端 `WorkspaceOutput`：`id`, `chatId`, `content`, `createdAt`。
+1. Frontend sends prompt and `uid_chat`.
+2. Backend loads `chats/session`.
+3. Backend resolves selected `uid_model` and `uid_lora`.
+4. Backend validates that the LoRA belongs to the same base model.
+5. Backend calls self-hosted vLLM with the selected LoRA adapter.
+6. Backend writes user and assistant entries to `messages`.
+7. Frontend renders assistant markdown and can download it directly.
 
-### 4.3 Base Model Upgrade
+### 4.3 Update Source Files or Base Model
 
-1. 新增或启用 `base_models` row。
-2. 找出需要迁移的 `style_profiles`。
-3. 用 `paired_dataset_items` 为新 base model 渲染新的 `training_prompt_artifacts`。
-4. 创建新 `style_versions` 和 `training_jobs`。
-5. 训练成功后切换 `active_version_id`，并重建受影响 chat 的 `chat_agent_prompts`。
-6. 旧 adapter 可删除；paired dataset 不能删。
+1. User uploads new files or selects a new base model.
+2. Backend creates a new `loras.version`.
+3. New source file batch and training job are attached to that LoRA version.
+4. Previous LoRA versions remain visible as historical versions unless deleted by product policy.
 
-## 5. API Contract 修订建议
+## 5. Design Boundary
 
-前端当前可先兼容，但 backend v1 建议按以下方向收敛：
-
-- Auth path 统一为 `/auth/login`, `/auth/register`, `/auth/logout`，或者明确改为 Supabase Auth 直连，backend 不做密码登录。
-- `GET /base-models` 同时服务 `/app` 和 `/style`。当前 DB 临时兼容 `standard/creative/precise`，但长期应由 backend catalog 驱动 dropdown。
-- `/app` 的 `default/warm/direct` style IDs 需要后端 onboarding 创建用户级 style profiles，并通过 `style_profiles.slug` 映射；长期更好是前端改成从 `/styles` 拉取真实用户 styles。
-- `POST /generate` 入参保留 `prompt/chatId` 兼容前端，但 backend schema 应支持 `projectId/modelId/styleProfileId/styleVersionId`。
-- `POST /generate` 不是裸 completion；必须走 chat agent orchestration：`chat_agent_prompts` + memory + matching LoRA adapter。
-- `POST /outputs { id }` 只做 save/unsave 状态更新，不负责创建 output 正文。
-- `/styles` 创建接口不能只接 `sourcesMetadata`；需要 multipart upload 或 `source_file_ids`。
-- `/styles` 创建和 `/styles/{id}/versions` 创建都必须触发 training prompt artifact 生成和 GPU upload，不能只创建 metadata。
-- style list API 建议只返回 sidebar summary；detail/versions 单独走 `/styles/{id}/versions`。
-
-## 6. 设计边界
-
-- live inference path 只能是 backend -> self-hosted vLLM + selected LoRA adapter。
-- closed-source LLM 只能用于 offline data synthesis，不能进入 runtime generation。
-- 不增加 post-processing style rewriter。
-- LoRA adapter 是可丢弃 artifact；`paired_dataset_items` 是 source of truth。
+- Live inference path remains backend -> self-hosted vLLM + selected LoRA adapter.
+- No closed-source API should enter runtime generation.
+- No post-processing style rewriter model.
+- LoRA is the runtime artifact; source files are temporary training inputs in MVP.

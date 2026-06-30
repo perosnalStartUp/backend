@@ -30,8 +30,8 @@ The frontend has already separated API boundaries by domain:
 That direction is correct. The main problems are not "missing endpoints", but "contract quality":
 
 1. workspace generation context is under-specified;
-2. output save contract is not self-consistent;
-3. style training API only sends source metadata, which is not enough for real training;
+2. output persistence should not be a backend resource for MVP;
+3. style training API must support real temporary file upload, not metadata-only training;
 4. style list/detail boundaries are mixed together;
 5. account endpoints are duplicated and not normalized;
 6. model catalog is inconsistent between `/app` and `/style`.
@@ -43,11 +43,11 @@ That direction is correct. The main problems are not "missing endpoints", but "c
 1. `generate` input is too thin for real backend routing.
    Current frontend only sends `{ prompt, chatId? }`, but the actual generation depends on project/chat, base model, style profile, and likely a specific style version. If `chatId` is absent, the backend cannot know which model/style to use. This is visible in [project/types/workspace.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/workspace.ts:47) and [project/components/MainPage/MainWorkspace.tsx](/Users/eric/Documents/starUp/personal_lora/webPage/project/components/MainPage/MainWorkspace.tsx:72).
 
-2. `save output` is currently not a valid persistence contract.
-   The frontend calls `POST /outputs` with only `{ id }`, but that only works if generation already persisted the full output server-side. If generation is stateless, backend cannot save anything from `id` alone. Current contract is in [project/lib/api/workspace.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/workspace.ts:93).
+2. `outputs` should not be modeled as a backend persistence resource for MVP.
+   The current product decision is that generated markdown lives in `messages`, and the frontend markdown view can download the visible content directly. Backend does not need an `outputs` table unless product later needs saved draft documents independent of chat history. Current contract is in [project/lib/api/workspace.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/workspace.ts:93).
 
-3. style training API cannot work with real files.
-   Current style create/version requests only send `filename`, `sizeBytes`, and optional `fingerprint`, while the UI collects actual `File[]`. That is enough for display, not enough for training. Current shape is in [project/lib/api/style.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/style.ts:87) and [project/lib/style/client.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/style/client.ts:67).
+3. style training API cannot work with metadata-only input.
+   Current style create/version requests only send `filename`, `sizeBytes`, and optional `fingerprint`, while the UI collects actual `File[]`. Backend needs a temporary upload path so the GPU training service can consume the files. After training completes, file content can be deleted while lightweight file-list records remain for the LoRA info view. Current shape is in [project/lib/api/style.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/style.ts:87) and [project/lib/style/client.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/style/client.ts:67).
 
 ### P2
 
@@ -157,7 +157,7 @@ Frontend usage today:
 - `GET /chats`
 - `POST /chats`
 - `POST /generate`
-- `POST /outputs`
+- `POST /outputs` currently exists in the frontend, but should become a frontend-only markdown download flow or be treated as a no-op compatibility endpoint
 - `GET /account/settings`
 - `PATCH /account/profile`
 - `POST /auth/logout`
@@ -203,12 +203,13 @@ Assessment:
 - project/chat create shape is acceptable for MVP;
 - `GET /chats` should support `projectId` filtering or a dedicated nested route;
 - `generate` is not sufficient for real model/style resolution;
-- `save output` contract is not reliable.
+- `outputs` should not be treated as a persisted backend resource for MVP.
 
 Recommended:
 
-- generation should be a persisted draft creation API, not an opaque fire-and-forget call;
-- output save should be an update to an existing output resource.
+- generation should append user/assistant entries to `messages`;
+- markdown download should use the frontend md view content;
+- remove or no-op the legacy `POST /outputs` contract unless product later adds saved documents.
 
 ### 4.4 `/style`
 
@@ -628,15 +629,16 @@ Rules:
 
 - if `chatId` is present, backend may infer model/style from the chat;
 - if `chatId` is absent, `context.modelId` and `context.styleVersionId` should be required;
-- backend persists the generated draft and returns a stable `outputId`.
+- backend writes the user prompt and assistant response to `messages`;
+- backend does not create an `outputs` row in the MVP schema.
 
 Response:
 
 ```json
 {
   "data": {
-    "output": {
-      "id": "out_123",
+    "message": {
+      "id": "msg_456",
       "chatId": "chat_123",
       "status": "completed",
       "content": "# Draft\n\n...",
@@ -646,26 +648,18 @@ Response:
 }
 ```
 
-### `PATCH /api/v1/outputs/{outputId}`
+### Markdown Download
 
 Purpose:
 
-- save, bookmark, or mark draft state
+- frontend downloads the current markdown view content as a file;
+- backend persistence is not required beyond the `messages` row.
 
-Request:
-
-```json
-{
-  "saved": true
-}
-```
-
-This is better than `POST /outputs { id }`.
-
-Optional future endpoints:
+Optional future backend endpoints, only if product adds saved document management:
 
 - `GET /api/v1/chats/{chatId}/outputs`
 - `GET /api/v1/outputs/{outputId}`
+- `PATCH /api/v1/outputs/{outputId}`
 
 ## 5.6 Style Management
 
@@ -692,7 +686,7 @@ Response:
 
 ### `POST /api/v1/styles`
 
-Create style profile and first training version together.
+Create voice/LoRA set and first LoRA version together.
 
 Request:
 
@@ -702,7 +696,7 @@ Request:
   "initialVersion": {
     "baseModelId": "qwen7b-v2",
     "shortDescription": "Original voice",
-    "sourceIds": ["src_1", "src_2", "src_3"],
+    "sourceFileListId": "file_list_123",
     "constraints": "Keep direct founder voice.",
     "remarks": "Initial training"
   }
@@ -722,13 +716,13 @@ Response:
       "updatedAt": "2026-06-18T10:00:00Z"
     },
     "version": {
-      "id": "ver_456",
+      "id": "lora_456",
       "generatedVersion": "V1",
-      "status": "pending"
+      "status": "training"
     },
     "trainingJob": {
       "id": "job_789",
-      "status": "pending"
+      "status": "training"
     }
   }
 }
@@ -748,7 +742,7 @@ Response:
 {
   "data": [
     {
-      "id": "ver_456",
+      "id": "lora_456",
       "styleProfileId": "style_123",
       "generatedVersion": "V2",
       "shortDescription": "Launch posts",
@@ -760,10 +754,7 @@ Response:
           "id": "src_1",
           "filename": "founder-posts.md",
           "uploadedAt": "2026-06-18T10:00:00Z",
-          "sizeBytes": 12345,
-          "wordCount": 3200,
-          "fingerprint": "sha256:abc",
-          "isDuplicate": false
+          "sizeBytes": 12345
         }
       ],
       "remarks": "Added product launch content",
@@ -785,7 +776,7 @@ Request:
   "baseModelId": "qwen7b-v2",
   "basedOnVersionId": "ver_123",
   "shortDescription": "Launch posts",
-  "sourceIds": ["src_1", "src_2", "src_3"],
+  "sourceFileListId": "file_list_123",
   "constraints": "Maintain directness",
   "remarks": "Retry with launch corpus"
 }
@@ -878,7 +869,8 @@ Request:
 
 ```json
 {
-  "sourceIds": ["src_1"]
+  "sourceIds": ["src_1"],
+  "loraId": "lora_456"
 }
 ```
 
@@ -889,12 +881,10 @@ Response:
   "data": [
     {
       "id": "src_1",
+      "sourceFileListId": "file_list_123",
       "filename": "founder-posts.md",
       "uploadedAt": "2026-06-18T10:00:00Z",
-      "sizeBytes": 12345,
-      "wordCount": 3200,
-      "fingerprint": "sha256:abc",
-      "isDuplicate": false
+      "sizeBytes": 12345
     }
   ]
 }
@@ -902,11 +892,10 @@ Response:
 
 This gives backend enough information to:
 
-- store files;
-- compute fingerprints;
-- deduplicate;
-- extract metadata;
+- temporarily store files for GPU training;
 - feed training jobs.
+
+After the training flow completes, uploaded file content can be deleted. The MVP schema keeps only the lightweight file batch/file rows required for status and LoRA info display.
 
 ## 6. Mapping: Frontend Current Contract vs Recommended Backend Contract
 
@@ -918,9 +907,9 @@ This gives backend enough information to:
 | Projects | good MVP shape | keep, but add timestamps/default version |
 | Chats | global list only | add `projectId`, pagination |
 | Generate | `{ prompt, chatId? }` | add explicit context or infer from persisted chat |
-| Save output | `POST /outputs { id }` | `PATCH /outputs/{id}` |
+| Save output | `POST /outputs { id }` | no backend persistence for MVP; frontend downloads md view |
 | Styles list | returns nested versions implicitly | summary list only |
-| Style create/version | metadata only | use `sourceIds` after upload |
+| Style create/version | metadata only | upload temporary files, then use `sourceFileListId` |
 | Generated version | provided by frontend | owned by backend |
 
 ## 7. Backend Implementation Priority
@@ -930,7 +919,7 @@ Recommended order:
 1. auth normalization: login/register/logout/wechat
 2. account read/update: `GET /me`, `PATCH /me`
 3. unified model catalog: `GET /models`
-4. workspace persistence: projects/chats/generations/outputs
+4. workspace persistence: projects/chats/generations/messages
 5. source upload pipeline
 6. style training orchestration
 7. style activation/cancel/delete actions
@@ -942,4 +931,4 @@ After backend aligns to this design, frontend should be adjusted in four places:
 1. `/style` initial load should call real `listStyleProfiles()` and `listVersions()`;
 2. `/app` should stop using mock `BASE_MODELS` and `STYLE_PROFILES`;
 3. generation should send explicit style version context;
-4. style create/version flow should upload source files first, then submit `sourceIds`.
+4. style create/version flow should upload source files first, then submit a `sourceFileListId`.

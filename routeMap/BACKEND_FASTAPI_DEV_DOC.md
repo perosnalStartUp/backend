@@ -38,7 +38,7 @@ Date: 2026-06-18
 - `GET /chats`
 - `POST /chats`
 - `POST /generate`
-- `POST /outputs`
+- `POST /outputs` legacy compatibility only; MVP download is frontend-only from the md view
 - `GET /account/settings`
 - `PATCH /account/profile`
 - `POST /auth/logout`
@@ -91,7 +91,7 @@ Date: 2026-06-18
 - 当前前端是明显的 CRUD + session + async job 结构，FastAPI 很适合；
 - `/style` 页需要异步训练任务，Redis + worker 比同步阻塞接口更合理；
 - 前端大量使用 `credentials: "include"`，cookie session 模式比纯 bearer token 更贴近现状。
-- 当前 output 只有 markdown 文本，直接存 PostgreSQL 即可，不需要为 output 单独引入文件存储。
+- 当前生成结果作为 assistant message 存在 `messages` 中；markdown 文件下载由前端 md view 完成，MVP 不需要单独的 `outputs` 表。
 
 ---
 
@@ -113,7 +113,6 @@ backend/
           projects.py
           chats.py
           generations.py
-          outputs.py
           models.py
           styles.py
           style_versions.py
@@ -134,7 +133,6 @@ backend/
         chat.py
         message.py
         chat_summary.py
-        output.py
         base_model.py
         style_profile.py
         style_version.py
@@ -148,7 +146,6 @@ backend/
       chat.py
       message.py
       generation.py
-      output.py
       model_catalog.py
       style.py
       source_file.py
@@ -157,7 +154,6 @@ backend/
       projects.py
       chats.py
       messages.py
-      outputs.py
       styles.py
     services/
       auth_service.py
@@ -288,276 +284,199 @@ backend 行为建议：
 
 ## 7. 数据模型建议
 
-> 2026-06-18 update: 根据当前 frontend `/Users/eric/Documents/starUp/personal_lora/webPage/project`
-> 的 `types/` 和 `lib/api/` 重新对齐后，数据库 schema 已落到 SQLAlchemy model 和
-> Alembic migration。以 `routeMap/DATABASE_SCHEMA.md` 和 `app/db/models/core.py`
-> 为准；本节保留为解释性说明。
+> 2026-06-29 update: MVP schema 已收敛到轻量设计，参考
+> [DATABASE_SCHEMA.md](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DATABASE_SCHEMA.md)
+> 和 [DB_design/mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DB_design/mvp_database_design.png)。
 >
-> 重要修订：backend 不只是保存训练 job 状态。backend 还负责把 source/paired dataset
-> 渲染成 base-model-specific training prompt/package 并上传到 GPU service；runtime
-> generation 也不是裸 completion，而是每个 chat 挂载独特 agent prompt + memory policy，
-> 并强制匹配 style version 的训练 base model。
+> 当前产品取舍：上传文件是临时训练输入，训练流程结束后可以删除文件内容；数据库只保留 LoRA info 页面需要的轻量文件列表。MVP 不保存 `paired_dataset_items`，也不建 `outputs` 表。
 
-## 7.1 users
+## 7.1 `user_profile`
 
 ```text
-users
-- id (uuid)
-- email (unique)
-- password_hash
-- display_name
-- email_verified_at
-- created_at
-- updated_at
-```
-
-## 7.2 projects
-
-对应前端：
-
-- [Project](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/workspace.ts:27)
-
-建议表：
-
-```text
-projects
-- id
-- user_id
+user_profile
+- uuid
 - name
-- default_model_id
-- default_style_profile_id
-- default_style_version_id
-- created_at
-- updated_at
-```
-
-## 7.3 chats
-
-对应前端：
-
-- [Chat](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/workspace.ts:33)
-
-建议表：
-
-```text
-chats
-- id
-- user_id
-- project_id nullable
-- name
-- model_id
-- style_profile_id
-- style_version_id
-- created_at
-- updated_at
-```
-
-## 7.4 messages
-
-这是 memory 的基础表。
-
-建议表：
-
-```text
-messages
-- id
-- chat_id
-- role                 # system / user / assistant
-- content_markdown
-- sequence_number
-- created_at
+- email
+- password_hash nullable
+- plan
+- create_time
+- update_time
 ```
 
 说明：
 
-- 所有对话历史都应该先存 `messages`；
-- `assistant` 的普通回复只需要存到这里；
-- 不要只存最终草稿，不存 message history，否则无法做连续对话 memory。
+- 如果使用 Supabase Auth，不要存密码。
+- 如果 backend 自建 auth，只保存 `password_hash`。
+- `user_profile 1:n work_space_sets`。
+- `user_profile 1:n voice_lora_sets`。
 
-## 7.5 chat_summaries
-
-这是 summary memory 的核心表。
-
-建议表：
+## 7.2 `work_space_sets`
 
 ```text
-chat_summaries
-- id
-- chat_id
-- summary_markdown
-- covered_until_sequence
-- created_at
-- updated_at
+work_space_sets
+- uid_workspace
+- uuid FK
+- workspace_name
+- desc
+- create_time
+```
+
+对应前端 projects/workspaces。
+
+## 7.3 `voice_lora_sets`
+
+```text
+voice_lora_sets
+- uid_set
+- uuid FK
+- set_name
+- set_status
 ```
 
 说明：
 
-- `summary_markdown` 用于压缩较早历史；
-- `covered_until_sequence` 表示摘要已经覆盖到哪一条消息；
-- 下次生成时，backend 只需要：
-  - 取这条 summary；
-  - 再取最近 N 条尚未压缩或需要保留的 messages；
-  - 拼成最终发给模型的上下文。
+- 这是用户可见的 voice/style 容器。
+- 一个用户可以有多个 set。
+- 一个 set 可以有多个 LoRA versions。
 
-## 7.6 outputs
-
-对应前端：
-
-- [WorkspaceOutput](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/workspace.ts:40)
-
-建议表：
+## 7.4 `models`
 
 ```text
-outputs
-- id
-- user_id
-- chat_id nullable
-- source_message_id nullable
-- title nullable
-- prompt_text
-- content_markdown
+models
+- uid_model
+- model_name
+- max_content
+- max_output
+```
+
+说明：
+
+- workspace generation 和 LoRA training 共用这张模型目录。
+- 业务逻辑使用 `uid_model`，不要依赖 display name 做关联。
+
+## 7.5 `loras`
+
+```text
+loras
+- uid_lora
+- uid_set FK
+- uid_file_list FK
+- base_model_name
+- uid_base_model FK
+- version
+- lora_name
+- lora_status
+- desc
+- save_path
+- create_time
+- update_time
+```
+
+说明：
+
+- LoRA row 是前端可见的版本记录。
+- `lora_status` 至少支持 `training`, `succeed`, `error`。
+- 训练中或失败的 row 也可以存在，方便前端展示状态和文件列表。
+- `save_path` 只在训练成功后指向 adapter artifact。
+
+## 7.6 `sourceFiles_list`
+
+```text
+sourceFiles_list
+- uid_file_list
+- uid_lora FK
+- upload_time
+- counts
+```
+
+说明：
+
+- 这是某个 LoRA version 对应的上传文件批次。
+- 设计上挂在 `loras` 下面，是因为 LoRA info 页面需要展示当时使用的文件。
+- 它不是 durable dataset。
+
+## 7.7 `sourceFiles`
+
+```text
+sourceFiles
+- uid_file
+- uid_file_list FK
+- file_name
+- file_path_local
+- file_path_server
+- file_size
+- upload_time
+- files
+```
+
+说明：
+
+- 文件内容是临时训练输入，可以在训练流程结束后删除。
+- 如果文件已删除，代码不能假设 `file_path_local` / `file_path_server` 仍可下载。
+
+## 7.8 `training`
+
+```text
+training
+- uid_training
+- uid_lora FK
+- uid_model FK
+- gpu_job
+- training_log_path
+- create_time
+- end_time
+- training_cost
 - status
-- is_saved
-- content_size_bytes
-- created_at
-- updated_at
 ```
 
 `status` 建议：
 
-- `pending`
-- `completed`
-- `failed`
+- `training`
+- `succeed`
+- `error`
 
 说明：
 
-- 当前你只有 markdown 输出，所以 `content_markdown` 直接存 PostgreSQL 即可；
-- `outputs` 不是 memory 的基础表，`messages` 才是；
-- `outputs` 的角色是“可单独打开、可保存的草稿文档”；
-- 如果一条 assistant 回复只是普通聊天，不一定要单独插入 `outputs`；
-- 推荐做法：
-  - 所有 user / assistant 内容都写入 `messages`
-  - 只有需要单独展示为文档草稿时，才额外写一条 `outputs`
+- 前端主要读取 training status。
+- 失败训练可以保留 `loras.lora_status=error`。
+- 如果训练失败且文件仍未删除，可以 retry；如果文件已删除，新的训练/version 需要重新上传。
 
-## 7.7 model_catalog
-
-当前前端有两套模型语义：
-
-- workspace mock: `Standard / Creative / Precise`
-- style mock: `Qwen7B V1 / Qwen7B V2 / Qwen8B V1`
-
-backend 应统一成一张 catalog 表：
+## 7.9 `chats/session`
 
 ```text
-base_models
-- id
-- name
-- display_name
-- model_family
-- version
-- capabilities (jsonb)
-- max_tokens
-- is_available
-- created_at
-- updated_at
+chats/session
+- uid_chat
+- uid_workspace FK
+- title
+- uid_model FK
+- uid_lora FK
+- summary_text
+- create_time
 ```
 
-## 7.8 style_profiles
+说明：
 
-对应前端：
+- generation 从 chat 解析 `uid_model` 和 `uid_lora`。
+- backend 必须校验所选 LoRA 的 base model 和 chat model 匹配。
 
-- [StyleProfile](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/style.ts:61)
-
-建议表：
+## 7.10 `messages`
 
 ```text
-style_profiles
-- id
-- user_id
-- name
-- active_version_id nullable
-- created_at
-- updated_at
-- deleted_at nullable
+messages
+- id_message PK auto-growth
+- uid_session FK
+- seq
+- role
+- content
+- token_count
+- create_time
 ```
 
-## 7.9 style_versions
+说明：
 
-对应前端：
-
-- [PromptLayerVersion](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/style.ts:44)
-
-建议表：
-
-```text
-style_versions
-- id
-- style_profile_id
-- generated_version
-- short_description nullable
-- base_model_id
-- based_on_version_id nullable
-- status
-- remarks nullable
-- constraints nullable
-- training_job_id nullable
-- created_at
-- updated_at
-```
-
-`status` 建议直接对齐前端：
-
-- `ready`
-- `active`
-- `training`
-- `pending`
-- `failed`
-- `draft`
-- `canceled`
-
-## 7.10 source_files
-
-```text
-source_files
-- id
-- user_id
-- filename
-- storage_key
-- content_type
-- size_bytes
-- word_count nullable
-- token_count nullable
-- fingerprint nullable
-- is_duplicate
-- uploaded_at
-```
-
-## 7.11 style_version_sources
-
-多对多表：
-
-```text
-style_version_sources
-- style_version_id
-- source_file_id
-```
-
-## 7.12 training_jobs
-
-```text
-training_jobs
-- id
-- user_id
-- style_profile_id
-- style_version_id
-- status
-- error_message nullable
-- provider_job_id nullable
-- created_at
-- started_at nullable
-- finished_at nullable
-- canceled_at nullable
-```
+- 所有 user / assistant 内容都写入 `messages`。
+- assistant 生成的 markdown 就存在 `messages.content`。
+- markdown 下载由前端当前 md view 完成，不需要 backend `outputs` 表。
 
 ---
 
@@ -575,7 +494,6 @@ POST /projects
 GET  /chats
 POST /chats
 POST /generate
-POST /outputs
 GET  /account/settings
 PATCH /account/profile
 POST /auth/logout
@@ -600,7 +518,6 @@ async def login_legacy(...):
 /api/v1/chats
 /api/v1/chats/{chat_id}/messages
 /api/v1/chats/{chat_id}/generate
-/api/v1/outputs
 /api/v1/models
 /api/v1/styles
 ```
@@ -628,8 +545,6 @@ async def login_legacy(...):
 - `POST /api/v1/chats`
 - `GET /api/v1/chats/{chat_id}/messages`
 - `POST /api/v1/chats/{chat_id}/generate`
-- `PATCH /api/v1/outputs/{output_id}`
-- `GET /api/v1/chats/{chat_id}/outputs`
 
 ### Model Catalog
 
@@ -720,23 +635,20 @@ class AuthResult(BaseModel):
 class CreateProjectRequest(BaseModel):
     name: str
     base_model_id: str
-    style_profile_id: str
-    style_version_id: str | None = None
+    lora_set_id: str
 
 class CreateChatRequest(BaseModel):
     name: str
     project_id: str | None = None
     base_model_id: str
-    style_profile_id: str
-    style_version_id: str | None = None
+    lora_id: str
 
 class GenerateRequest(BaseModel):
     prompt: str
     chat_id: str | None = None
     project_id: str | None = None
     model_id: str | None = None
-    style_profile_id: str | None = None
-    style_version_id: str | None = None
+    lora_id: str | None = None
 
 class MessageRead(BaseModel):
     id: str
@@ -746,11 +658,6 @@ class MessageRead(BaseModel):
     sequence_number: int
     created_at: datetime
 
-class ChatSummaryRead(BaseModel):
-    chat_id: str
-    summary_markdown: str
-    covered_until_sequence: int
-    updated_at: datetime
 ```
 
 说明：
@@ -759,7 +666,7 @@ class ChatSummaryRead(BaseModel):
 - 但 backend schema 建议从第一版开始就预留完整上下文；
 - 兼容当前前端时，可以把缺失字段从 chat/project 默认配置中推导。
 - `MessageRead` 用于前端切换 chat 时读取历史消息；
-- `ChatSummaryRead` 不一定直接给前端，但 backend 内部会依赖它做 summary memory。
+- MVP 不要求 `ChatSummaryRead` 或 `chat_summaries` 表。
 
 ## 9.4 Style Schema
 
@@ -771,7 +678,7 @@ class CreateStyleRequest(BaseModel):
 class CreateStyleInitialVersion(BaseModel):
     base_model_id: str
     short_description: str | None = None
-    source_ids: list[str]
+    source_file_list_id: str
     constraints: str | None = None
     remarks: str | None = None
 
@@ -779,7 +686,7 @@ class CreateStyleVersionRequest(BaseModel):
     base_model_id: str
     based_on_version_id: str | None = None
     short_description: str | None = None
-    source_ids: list[str]
+    source_file_list_id: str
     constraints: str | None = None
     remarks: str | None = None
 ```
@@ -982,19 +889,17 @@ class CreateStyleVersionRequest(BaseModel):
 
 1. 若有 `chatId`，查 chat；
 2. 先写入一条 `user` message；
-3. 从 chat 解析 `model/style_profile/style_version`；
-4. 读取 `chat_summaries`；
-5. 再读取最近 N 条 messages；
+3. 从 chat 解析 `uid_model/uid_lora`；
+4. 校验 LoRA 对应的 base model 和 chat model 一致；
+5. 读取最近 N 条 messages；
 6. 组装成：
    - system prompt
    - style constraints
-   - summary memory
    - recent messages
    - current user input
 7. 调用 LLM 服务；
 8. 写入一条 `assistant` message；
-9. 如果这次结果需要作为可单独打开的文档，再写入 `outputs`；
-10. 返回：
+9. 返回：
 
 ```json
 {
@@ -1012,17 +917,17 @@ class CreateStyleVersionRequest(BaseModel):
 
 backend 必须自己持久化 message history。
 
-否则后续 chat 切换和 summary memory 都无法工作。
+否则后续 chat 切换、上下文续写和未来 summary memory 都无法工作。
 
 ## 10.9 Summary Memory 方案
 
-你当前最适合的 memory 方案，不是“每次把全部历史都塞回模型”，而是：
+MVP 可以先不建 `chat_summaries` 表，直接使用最近 N 条 messages。等对话明显变长后，再升级为：
 
 ```text
 summary + recent messages + current input
 ```
 
-建议规则：
+未来建议规则：
 
 1. 每个 chat 维护一条 `chat_summaries`
 2. 每累计到一定数量的新消息，比如 20 条，就触发一次摘要更新
@@ -1051,7 +956,7 @@ summary + recent messages + current input
 - 很适合你这种 markdown 写作产品；
 - 对“切换 chat 后继续聊”也足够稳定。
 
-## 10.10 保存输出
+## 10.10 保存/下载输出
 
 当前前端是：
 
@@ -1061,20 +966,15 @@ summary + recent messages + current input
 }
 ```
 
-因为你现在的 output 只有 markdown 文本，所以建议：
+当前产品决定：MVP 不做 backend `outputs` 持久化。生成内容已经在 assistant message 里，下载由前端 md view 直接生成文件。
 
-- 直接把 `content_markdown` 存 PostgreSQL；
-- 不需要为 output 走对象存储；
-- `outputs` 只存“文档草稿”，不要承担 memory 职责。
+兼容实现：
 
-建议兼容实现：
+- `POST /outputs` 可以临时返回成功，或前端改为不调用；
+- 不创建 `outputs` 表；
+- 不维护 `is_saved` 状态。
 
-- `POST /outputs`
-- 根据 `id` 将 `outputs.is_saved = true`
-
-长期建议：
-
-- 改成 `PATCH /outputs/{output_id}`
+以后如果产品要“保存草稿文档库”，再新增 `outputs` 表和 `PATCH /outputs/{output_id}`。
 
 ## 10.11 获取账号设置
 
@@ -1158,10 +1058,11 @@ summary + recent messages + current input
 推荐实现：
 
 1. 先走 source upload；
-2. backend 收到 `source_ids`；
+2. backend 创建 `sourceFiles_list` 和 `sourceFiles`；
 3. 创建 style profile；
-4. 同时创建第一版 `V1`；
-5. 生成 training job。
+4. 同时创建第一版 LoRA `V1`；
+5. 生成 training job；
+6. training 结束后可以删除上传文件内容，但保留 LoRA info 所需的轻量文件列表。
 
 ## 10.15 获取版本列表
 
@@ -1204,14 +1105,14 @@ backend 规则：
 
 ## 10.17 激活版本
 
-只有 `ready` 版本可激活。
+只有 `succeed` / `ready` 的 LoRA 版本可用于 chat generation。
 
 backend 行为：
 
 1. 校验版本属于当前用户；
-2. 校验状态为 `ready`；
-3. 更新 `style_profiles.active_version_id`
-4. 可选同步把该 version 状态设为 `active`
+2. 校验 `lora_status` 可用；
+3. 将前端选择的 chat/workspace 指向该 `uid_lora`；
+4. backend generation 时再次校验 LoRA base model 和 chat model 匹配。
 
 ## 10.18 取消训练任务
 
@@ -1219,13 +1120,13 @@ backend 行为：
 
 backend 行为：
 
-1. 标记 `training_jobs.status = canceled`
-2. 同步 `style_versions.status = canceled`
+1. 标记 `training.status = error` 或 `canceled`
+2. 同步 `loras.lora_status = error`
 3. 若外部训练平台已发起，调用 provider cancel
 
 ---
 
-## 11. 文件上传、训练任务与 Output 存储边界
+## 11. 文件上传、训练任务与 Markdown 下载边界
 
 ## 11.1 为什么不能直接只传 metadata
 
@@ -1237,20 +1138,17 @@ backend 行为：
 
 - filename
 - sizeBytes
-- fingerprint?
 
 那 backend 无法：
 
-- 保存原始文件；
-- 计算真实 fingerprint；
-- 提取字数/token；
+- 临时接收训练文件；
 - 做训练。
 
 注意：
 
 - 这里讨论的是 `/style` 训练源文件；
-- 不是聊天 output；
-- 你的聊天 output 只有 markdown，直接存数据库即可。
+- 不是聊天 markdown 下载；
+- 聊天生成内容存在 `messages.content`，下载由前端 md view 完成。
 
 ## 11.2 推荐上传流程
 
@@ -1288,7 +1186,8 @@ backend 行为：
 
 ### 第二步：前端直传对象存储
 
-- S3 / MinIO / Supabase Storage 均可
+- S3 / MinIO / Supabase Storage 均可；
+- 文件内容是临时训练输入，训练流程结束后可以删除。
 
 ### 第三步：确认上传完成
 
@@ -1298,7 +1197,8 @@ backend 行为：
 
 ```json
 {
-  "sourceIds": ["src_1", "src_2"]
+  "sourceIds": ["src_1", "src_2"],
+  "loraId": "lora_1"
 }
 ```
 
@@ -1309,12 +1209,10 @@ backend 行为：
   "data": [
     {
       "id": "src_1",
+      "sourceFileListId": "file_list_1",
       "filename": "founder-posts.md",
       "uploadedAt": "2026-06-18T10:00:00Z",
-      "sizeBytes": 12345,
-      "wordCount": 3200,
-      "fingerprint": "sha256:abc",
-      "isDuplicate": false
+      "sizeBytes": 12345
     }
   ]
 }
@@ -1326,13 +1224,16 @@ backend 行为：
 
 建议流程：
 
-1. API 创建 style version；
-2. 创建 `training_jobs` 记录，状态 `pending`；
-3. 推送到 Redis queue；
-4. worker 异步执行训练；
-5. 训练完成后更新：
-   - `training_jobs.status`
-   - `style_versions.status`
+1. API 创建 LoRA version；
+2. 创建 `sourceFiles_list` 和 `sourceFiles`；
+3. 创建 `training` 记录，状态 `training`；
+4. 推送到 Redis queue；
+5. worker 异步执行训练；
+6. 训练完成后更新：
+   - `training.status`
+   - `loras.lora_status`
+   - `loras.save_path`
+7. 训练流程结束后可以删除上传文件内容。
 
 可选队列方案：
 
@@ -1342,26 +1243,26 @@ backend 行为：
 
 如果项目倾向简单，优先推荐 `arq`。
 
-## 11.4 Output 存储策略
+## 11.4 Markdown 下载策略
 
 对你当前项目，建议明确区分：
 
-### A. memory 存储
+### A. chat history
 
 - 用 `messages`
-- 用 `chat_summaries`
 
-### B. 文档草稿存储
+### B. markdown download
 
-- 用 `outputs.content_markdown`
+- 前端从当前 md view 直接下载
+- backend 不建 `outputs` 表
 
-当前你只有 markdown 输出，所以这里不建议为 `outputs` 引入对象存储分流。
+当前你只有 markdown 输出，所以这里不建议为 output 引入对象存储或数据库表。
 
-只有当以后出现下面情况时，才考虑把 output 从数据库迁到对象存储：
+只有当以后出现下面情况时，才考虑新增 `outputs` 或对象存储：
 
-- 单篇 output 极长
+- 需要独立文档库
+- 需要保存大量历史导出文件
 - output 里开始混入附件或富媒体
-- 需要保存大量导出文件而不只是 markdown 正文
 
 ---
 
@@ -1438,24 +1339,24 @@ allow_headers=["*"]
 9. `POST /chats`
 10. `GET /chats/{chat_id}/messages`
 11. `POST /generate` 或 `POST /chats/{chat_id}/generate`
-12. `POST /outputs`
-13. `chat_summaries` 的自动更新逻辑
+12. legacy `POST /outputs` no-op 或前端移除调用
 
 这一阶段可以先不做：
 
 - 真正 style 训练
 - 真正 source upload
 - billing
+- `chat_summaries`
 
 ## Phase 2：做正式 v1
 
 1. `/api/v1/*` 正式路由
 2. 统一模型目录 `/models`
-3. summary memory 的稳定触发策略
-4. style 列表/版本列表
-5. source upload
-6. training jobs
-7. style activate/cancel/delete
+3. style 列表/版本列表
+4. source upload
+5. training jobs
+6. style activate/cancel/delete
+7. summary memory 的稳定触发策略，如果真实长对话需要
 
 ## Phase 3：补体验与稳定性
 
@@ -1478,7 +1379,6 @@ allow_headers=["*"]
 - version naming
 - sidebar status derivation backend logic
 - project/chat ownership check
-- summary rebuild logic
 - recent message window selection logic
 
 ### 集成测试
@@ -1488,7 +1388,6 @@ allow_headers=["*"]
 - create chat
 - get chat messages
 - generate output
-- save output
 - create style
 - create style version
 - activate style version
@@ -1509,10 +1408,10 @@ allow_headers=["*"]
 
 1. frontend 当前 `/style` 首页仍然用 mock 数据初始化，不会自动读取 backend list 接口。
 2. `generate` 当前只传 `prompt/chatId`，若 backend 未来要求完整上下文，需要同步改 frontend。
-3. `POST /outputs` 只传 `{id}`，必须保证 generation 已落库。
+3. `POST /outputs` 当前只传 `{id}`，MVP 应改为前端 md view 下载，或由 backend 做 no-op 兼容。
 4. `/register` 成功后 frontend 现在跳 `/`，但 `/` 还是占位页。
 5. `/forgot-password` 在 UI 中有入口，但还没有页面和完整 API 流程。
-6. 如果 summary 更新时机不稳定，聊天“记忆感”会忽强忽弱。
+6. 如果未来加入 summary memory，更新时机不稳定会让聊天“记忆感”忽强忽弱。
 
 ---
 
@@ -1523,10 +1422,10 @@ allow_headers=["*"]
 1. 先做一层兼容当前前端的 legacy 路由；
 2. 内部 service 直接按 `/api/v1` 结构组织；
 3. session 用 cookie；
-4. generation 一定先落 `messages`，必要时再落 `outputs`；
-5. memory 采用 `chat_summaries + recent messages`；
-6. style 训练一定走异步 job；
-7. source 文件一定独立上传，不要继续只传 metadata。
+4. generation 一定落 `messages`，不要为 MVP 建 `outputs`；
+5. memory 先采用 recent messages，`chat_summaries` 延后；
+6. style/LoRA 训练一定走异步 job；
+7. source 文件一定独立上传，训练结束后可删除文件内容，仅保留 LoRA info 需要的轻量文件列表。
 
 这样做的好处是：
 

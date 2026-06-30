@@ -1,0 +1,98 @@
+-- User voice/style sets, LoRA versions, temporary training file lists, and GPU training jobs.
+
+CREATE TABLE IF NOT EXISTS voice_lora_sets (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+  set_name text NOT NULL,
+  set_status text NOT NULL DEFAULT 'active',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+
+  CONSTRAINT voice_lora_sets_name_not_blank CHECK (length(trim(set_name)) > 0),
+  CONSTRAINT voice_lora_sets_status_valid CHECK (set_status IN ('active', 'inactive', 'deleted')),
+  CONSTRAINT voice_lora_sets_user_name_unique UNIQUE (user_id, set_name)
+);
+
+DROP TRIGGER IF EXISTS trg_voice_lora_sets_updated_at ON voice_lora_sets;
+
+CREATE TRIGGER trg_voice_lora_sets_updated_at
+BEFORE UPDATE ON voice_lora_sets
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS loras (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  set_id uuid NOT NULL REFERENCES voice_lora_sets(id) ON DELETE CASCADE,
+  base_model_id uuid NOT NULL REFERENCES models(id) ON DELETE RESTRICT,
+  base_model_name text,
+  version integer NOT NULL,
+  lora_name text NOT NULL,
+  lora_status text NOT NULL DEFAULT 'training',
+  description text,
+  save_path text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+
+  CONSTRAINT loras_version_positive CHECK (version > 0),
+  CONSTRAINT loras_name_not_blank CHECK (length(trim(lora_name)) > 0),
+  CONSTRAINT loras_status_valid CHECK (lora_status IN ('training', 'succeed', 'error', 'deleted')),
+  CONSTRAINT loras_set_version_unique UNIQUE (set_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_loras_set_id ON loras(set_id);
+CREATE INDEX IF NOT EXISTS idx_loras_base_model_id ON loras(base_model_id);
+CREATE INDEX IF NOT EXISTS idx_loras_status ON loras(lora_status);
+
+DROP TRIGGER IF EXISTS trg_loras_updated_at ON loras;
+
+CREATE TRIGGER trg_loras_updated_at
+BEFORE UPDATE ON loras
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+-- A LoRA has at most one file batch. Query by source_file_lists.lora_id for the LoRA info page.
+CREATE TABLE IF NOT EXISTS source_file_lists (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  lora_id uuid NOT NULL UNIQUE REFERENCES loras(id) ON DELETE CASCADE,
+  upload_time timestamptz NOT NULL DEFAULT now(),
+  file_count integer NOT NULL DEFAULT 0,
+
+  CONSTRAINT source_file_lists_file_count_nonnegative CHECK (file_count >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS source_files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  file_list_id uuid NOT NULL REFERENCES source_file_lists(id) ON DELETE CASCADE,
+  file_name text NOT NULL,
+  file_path_local text,
+  file_path_server text,
+  file_size bigint,
+  file_status text NOT NULL DEFAULT 'uploaded',
+  upload_time timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz,
+
+  CONSTRAINT source_files_name_not_blank CHECK (length(trim(file_name)) > 0),
+  CONSTRAINT source_files_size_nonnegative CHECK (file_size IS NULL OR file_size >= 0),
+  CONSTRAINT source_files_status_valid CHECK (file_status IN ('uploaded', 'deleted', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_files_file_list_id ON source_files(file_list_id);
+
+CREATE TABLE IF NOT EXISTS training_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  lora_id uuid NOT NULL UNIQUE REFERENCES loras(id) ON DELETE CASCADE,
+  model_id uuid NOT NULL REFERENCES models(id) ON DELETE RESTRICT,
+  gpu_job_id text,
+  training_log_path text,
+  training_cost numeric(12, 4),
+  status text NOT NULL DEFAULT 'training',
+  error_message text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  ended_at timestamptz,
+
+  CONSTRAINT training_jobs_status_valid CHECK (status IN ('training', 'succeed', 'error', 'canceled')),
+  CONSTRAINT training_jobs_cost_nonnegative CHECK (training_cost IS NULL OR training_cost >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_training_jobs_model_id ON training_jobs(model_id);
+CREATE INDEX IF NOT EXISTS idx_training_jobs_status ON training_jobs(status);
