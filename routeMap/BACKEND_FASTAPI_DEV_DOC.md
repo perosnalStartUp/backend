@@ -41,7 +41,7 @@ Date: 2026-06-18
 - `POST /outputs` legacy compatibility only; MVP download is frontend-only from the md view
 - `GET /account/settings`
 - `PATCH /account/profile`
-- `POST /auth/logout`
+- `POST /logout`
 
 这些调用分别来自：
 
@@ -286,7 +286,7 @@ backend 行为建议：
 
 > 2026-06-30 update: MVP schema 已收敛为最终 10-table 设计，参考
 > [DATABASE_SCHEMA.md](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DATABASE_SCHEMA.md)
-> 和 [DB_design/mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DB_design/mvp_database_design.png)。
+> 和 [mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/mvp_database_design.png)。
 >
 > 当前产品取舍：上传文件是临时训练输入，训练流程结束后可以删除文件内容；数据库只保留 LoRA info 页面需要的轻量文件列表。MVP 不保存 `paired_dataset_items`，也不建 `outputs` 表。
 > 如果当前 ORM/Alembic 与这 10 张表不一致，后续 PR0 应以本文档和 PNG 为准修正 ORM/Alembic。
@@ -497,7 +497,7 @@ POST /chats
 POST /generate
 GET  /account/settings
 PATCH /account/profile
-POST /auth/logout
+POST /logout
 ```
 
 ### 兼容层实现建议
@@ -510,10 +510,10 @@ async def login_legacy(...):
     return await auth_service.login(...)
 ```
 
-长期建议仍然收敛到：
+长期建议仍然按业务域收敛到：
 
 ```text
-/api/v1/auth/*
+/api/v1/user/*
 /api/v1/me
 /api/v1/projects
 /api/v1/chats
@@ -525,13 +525,13 @@ async def login_legacy(...):
 
 ## 8.2 推荐正式路由
 
-### Auth
+### User
 
-- `POST /api/v1/auth/login`
-- `POST /api/v1/auth/register`
-- `POST /api/v1/auth/logout`
-- `POST /api/v1/auth/password/forgot`
-- `GET /api/v1/auth/oauth/wechat/start`
+- `POST /api/v1/user/login`
+- `POST /api/v1/user/register`
+- `POST /api/v1/user/logout`
+- `POST /api/v1/user/password/forgot`
+- `GET /api/v1/user/oauth/wechat/start`
 
 ### Account
 
@@ -1331,7 +1331,7 @@ allow_headers=["*"]
 
 1. `POST /login`
 2. `POST /register`
-3. `POST /auth/logout`
+3. `POST /logout`
 4. `GET /account/settings`
 5. `PATCH /account/profile`
 6. `GET /projects`

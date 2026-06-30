@@ -9,6 +9,13 @@ Before writing or modifying code, read these files in full:
 3. `ai/async-jobs.md` — training job queue rules
 4. `ai/api-contract.md` — response format and contract rules
 5. `ai/backend-context.md` — backend repo responsibilities, stack, and operational context
+6. For auth work, read `routeMap/AUTH_BACKEND_DEV_DOC.md`.
+
+Auth doc read command:
+
+```bash
+sed -n '1,260p' routeMap/AUTH_BACKEND_DEV_DOC.md
+```
 
 These files contain rules that are not inferable from the code itself.
 Do not skip them because the task seems simple.

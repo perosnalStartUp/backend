@@ -3,7 +3,7 @@
 Date: 2026-06-30
 
 These files define the final 10-table MVP schema from `routeMap/DATABASE_SCHEMA.md` and
-`routeMap/DB_design/mvp_database_design.png`.
+`app/migrition/DB_design/mvp_database_design.png`.
 
 If generated ORM models or Alembic migrations disagree with these SQL drafts, fix the code to match
 the 10-table design rather than expanding the MVP schema.

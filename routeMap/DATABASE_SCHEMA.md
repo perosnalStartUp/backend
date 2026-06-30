@@ -4,8 +4,8 @@ Date: 2026-06-30
 
 This document records the final MVP database design. The visual design reference is:
 
-- [DB_design/mvp_database_design.png](DB_design/mvp_database_design.png)
-- [DB_design/sql/README.md](DB_design/sql/README.md)
+- [mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/mvp_database_design.png)
+- [DB SQL README](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/README.md)
 
 This design has exactly 10 product tables:
 

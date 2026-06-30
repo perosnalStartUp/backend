@@ -58,8 +58,8 @@ That direction is correct. The main problems are not "missing endpoints", but "c
 5. account settings and subscription data are duplicated.
    `getAccountSettings()` already returns subscription info, while `getSubscriptionStatus()` exists separately but is not needed by the current UI. That will create redundant backend reads and duplicate schemas. Current shapes are in [project/types/account.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/types/account.ts:19) and [project/lib/api/account.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/account.ts:28).
 
-6. auth route naming is inconsistent.
-   `lib/api/config.ts` defines `/logout`, but `lib/api/account.ts` comments reserve `POST /auth/logout`. Login/register also use top-level `/login` and `/register`, while WeChat uses `/auth/wechat`. Backend should normalize these under `/auth/*`. See [project/lib/api/config.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/config.ts:30) and [project/lib/api/account.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/account.ts:11).
+6. user route naming is inconsistent.
+   `lib/api/config.ts` defines `/logout`, but `lib/api/account.ts` comments reserve `POST /auth/logout`. Login/register also use top-level `/login` and `/register`, while WeChat uses `/auth/wechat`. Backend should group account lifecycle endpoints under `/user/*`; `auth` is a mechanism, not the business domain. See [project/lib/api/config.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/config.ts:30) and [project/lib/api/account.ts](/Users/eric/Documents/starUp/personal_lora/webPage/project/lib/api/account.ts:11).
 
 ### P3
 
@@ -78,8 +78,8 @@ That direction is correct. The main problems are not "missing endpoints", but "c
 
 Frontend usage:
 
-- `POST /auth/login`
-- `GET /auth/oauth/wechat/start` or redirect endpoint
+- `POST /login`
+- `GET /user/oauth/wechat/start` or redirect endpoint
 
 Current input:
 
@@ -109,14 +109,14 @@ Assessment:
 Recommended:
 
 - keep login simple for MVP;
-- normalize path to `/auth/login`;
+- normalize path to `/user/login`;
 - return `user` plus optional `session` summary or `next_step`.
 
 ### 4.2 `/register`
 
 Frontend usage:
 
-- `POST /auth/register`
+- `POST /register`
 - same WeChat entry as login
 
 Current input:
@@ -146,7 +146,7 @@ Assessment:
 
 Recommended:
 
-- normalize path to `/auth/register`;
+- normalize path to `/user/register`;
 - add stable error codes like `EMAIL_ALREADY_EXISTS`, `WEAK_PASSWORD`.
 
 ### 4.3 `/app`
@@ -161,7 +161,7 @@ Frontend usage today:
 - `POST /outputs` currently exists in the frontend, but should become a frontend-only markdown download flow or be treated as a no-op compatibility endpoint
 - `GET /account/settings`
 - `PATCH /account/profile`
-- `POST /auth/logout`
+- `POST /logout`
 
 Current create project/chat input:
 
@@ -291,7 +291,7 @@ Frontend usage:
 
 - `GET /me`
 - `PATCH /me`
-- `POST /auth/logout`
+- `POST /logout`
 
 Current frontend boundary:
 
@@ -316,7 +316,7 @@ Recommended:
 
 - `GET /me`
 - `PATCH /me`
-- `POST /auth/logout`
+- `POST /api/v1/user/logout`
 
 ## 5. Recommended API Design
 
@@ -357,9 +357,9 @@ Suggested success shape:
 
 This is slightly more verbose than the current frontend direct-object shape, but it is much safer for observability and backend debugging.
 
-## 5.2 Auth
+## 5.2 User Account
 
-### `POST /api/v1/auth/login`
+### `POST /api/v1/user/login`
 
 Request:
 
@@ -386,7 +386,7 @@ Response:
 }
 ```
 
-### `POST /api/v1/auth/register`
+### `POST /api/v1/user/register`
 
 Request:
 
@@ -412,7 +412,7 @@ Response:
 }
 ```
 
-### `POST /api/v1/auth/logout`
+### `POST /api/v1/user/logout`
 
 Response:
 
@@ -424,7 +424,7 @@ Response:
 }
 ```
 
-### `POST /api/v1/auth/password/forgot`
+### `POST /api/v1/user/password/forgot`
 
 Request:
 
@@ -434,7 +434,7 @@ Request:
 }
 ```
 
-### `GET /api/v1/auth/oauth/wechat/start`
+### `GET /api/v1/user/oauth/wechat/start`
 
 Behavior:
 
@@ -902,7 +902,7 @@ After the training flow completes, uploaded file content can be deleted. The MVP
 
 | Area | Current frontend | Recommended backend |
 | --- | --- | --- |
-| Auth | `/login`, `/register`, `/logout`, `/auth/wechat` | `/auth/*` normalized |
+| User account | `/login`, `/register`, `/logout`, `/auth/wechat` | `/user/*` normalized |
 | Account | `getAccountSettings()` + `getSubscriptionStatus()` | `GET /me` only for read |
 | Models | workspace mock vs style mock split | one `/models` catalog |
 | Projects | good MVP shape | keep, but add timestamps/default version |

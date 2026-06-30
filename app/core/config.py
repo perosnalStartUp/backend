@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:3000"
     cors_allowed_origins: str | None = None
 
+    session_cookie_name: str = "personal_lora_session"
+    session_expire_days: int = 7
+    remember_me_expire_days: int = 30
+    session_cookie_secure: bool = False
+
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
     vllm_base_url: str | None = None

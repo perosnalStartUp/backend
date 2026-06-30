@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette import status
+
+from app.core.config import Settings, get_settings
+from app.core.errors import AppError
+from app.db.models.core import Profile
+from app.db.session import get_db_session
+from app.services.auth_service import AuthService
+
+
+def get_auth_service(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AuthService:
+    return AuthService(db, settings)
+
+
+async def get_current_user(
+    request: Request,
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Profile:
+    session_token = request.cookies.get(settings.session_cookie_name)
+    if session_token is None:
+        raise AppError(
+            "UNAUTHORIZED",
+            "Authentication required.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+    return await auth_service.get_authenticated_user(token=session_token)
