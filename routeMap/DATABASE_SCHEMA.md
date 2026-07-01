@@ -119,6 +119,7 @@ SQL fields:
 ```text
 id uuid PK default gen_random_uuid()
 user_id uuid not null FK user_profiles.id on delete cascade
+active_lora_id uuid nullable FK loras.id on delete set null
 set_name text not null
 set_status text not null default 'active'
 created_at timestamptz not null default now()
@@ -137,11 +138,13 @@ Relationships:
 ```text
 user_profiles 1:n voice_lora_sets
 voice_lora_sets 1:n loras
+voice_lora_sets n:0/1 loras through active_lora_id
 ```
 
 ### 2.4 `loras`
 
-LoRA version record. A row can represent a version that is training, succeeded, failed, or deleted.
+LoRA version record. A row can represent a version that is created, training, succeeded, failed,
+canceled, or deleted.
 
 SQL fields:
 
@@ -152,7 +155,8 @@ base_model_id uuid not null FK models.id on delete restrict
 base_model_name text nullable
 version integer not null
 lora_name text not null
-lora_status text not null default 'training'
+display_version text not null
+lora_status text not null default 'created'
 description text nullable
 save_path text nullable
 created_at timestamptz not null default now()
@@ -163,7 +167,8 @@ Constraints, indexes, and triggers:
 
 - `version` must be positive.
 - `lora_name` must not be blank.
-- `lora_status` must be `training`, `succeed`, `error`, or `deleted`.
+- `display_version` must not be blank.
+- `lora_status` must be `created`, `training`, `succeed`, `error`, `canceled`, or `deleted`.
 - `(set_id, version)` is unique.
 - Indexes exist on `set_id`, `base_model_id`, and `lora_status`.
 - `trg_loras_updated_at` maintains `updated_at`.
@@ -181,7 +186,10 @@ chats n:1 loras
 Notes:
 
 - `save_path` points to the adapter artifact after successful training.
-- A failed or still-training row may exist so frontend can show status and file-list history.
+- `display_version` is user-editable UI text such as `V1` / `V2`; `version` remains internal
+  ordering.
+- A created, failed, canceled, or still-training row may exist so frontend can show status and
+  file-list history.
 
 ### 2.5 `source_file_lists`
 
@@ -400,15 +408,20 @@ Rationale:
 
 1. User creates or selects a `voice_lora_sets` row.
 2. Backend creates a `loras` row with target `base_model_id`, `version`, and
-   `lora_status='training'`.
+   `lora_status='created'`.
 3. Backend creates one `source_file_lists` row for the LoRA and one or more `source_files` rows.
 4. Backend uploads temporary file content to the training process or temporary storage.
-5. Backend creates a `training_jobs` row and sends the job to the GPU service.
-6. On success, backend updates `loras.lora_status='succeed'`, `loras.save_path`, and
+5. Backend submits the version to the GPU service and creates a `training_jobs` row after the GPU
+   service accepts the request.
+6. On GPU submission, backend updates `loras.lora_status='training'` and
+   `training_jobs.status='training'`.
+7. On success, backend updates `loras.lora_status='succeed'`, `loras.save_path`, and
    `training_jobs.status='succeed'`.
-7. On failure, backend updates `loras.lora_status='error'`, `training_jobs.status='error'`, and
+8. On failure, backend updates `loras.lora_status='error'`, `training_jobs.status='error'`, and
    `training_jobs.error_message`.
-8. Source file content may be deleted after training while metadata rows remain.
+9. On cancel, backend updates `loras.lora_status='canceled'` and
+   `training_jobs.status='canceled'`.
+10. Source file content is deleted after success, failure, or cancel while metadata rows remain.
 
 ### 4.2 Create Workspace / Chat
 

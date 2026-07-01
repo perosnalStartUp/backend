@@ -12,6 +12,7 @@ from app.db.models.core import Profile
 from app.db.session import get_db_session
 from app.services.account_service import AccountService
 from app.services.auth_service import AuthService
+from app.services.style_service import StyleService
 from app.services.workspace_service import WorkspaceService
 
 
@@ -32,6 +33,12 @@ def get_account_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AccountService:
     return AccountService(db)
+
+
+def get_style_service(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> StyleService:
+    return StyleService(db)
 
 
 async def get_current_user(

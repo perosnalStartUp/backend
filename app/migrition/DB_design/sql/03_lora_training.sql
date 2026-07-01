@@ -3,6 +3,7 @@
 CREATE TABLE IF NOT EXISTS voice_lora_sets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+  active_lora_id uuid,
   set_name text NOT NULL,
   set_status text NOT NULL DEFAULT 'active',
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS loras (
   base_model_name text,
   version integer NOT NULL,
   lora_name text NOT NULL,
-  lora_status text NOT NULL DEFAULT 'training',
+  display_version text NOT NULL,
+  lora_status text NOT NULL DEFAULT 'created',
   description text,
   save_path text,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -35,9 +37,18 @@ CREATE TABLE IF NOT EXISTS loras (
 
   CONSTRAINT loras_version_positive CHECK (version > 0),
   CONSTRAINT loras_name_not_blank CHECK (length(trim(lora_name)) > 0),
-  CONSTRAINT loras_status_valid CHECK (lora_status IN ('training', 'succeed', 'error', 'deleted')),
+  CONSTRAINT loras_display_version_not_blank CHECK (length(trim(display_version)) > 0),
+  CONSTRAINT loras_status_valid
+    CHECK (lora_status IN ('created', 'training', 'succeed', 'error', 'canceled', 'deleted')),
   CONSTRAINT loras_set_version_unique UNIQUE (set_id, version)
 );
+
+ALTER TABLE voice_lora_sets
+  DROP CONSTRAINT IF EXISTS voice_lora_sets_active_lora_id_fkey;
+
+ALTER TABLE voice_lora_sets
+  ADD CONSTRAINT voice_lora_sets_active_lora_id_fkey
+  FOREIGN KEY (active_lora_id) REFERENCES loras(id) ON DELETE SET NULL;
 
 CREATE INDEX IF NOT EXISTS idx_loras_set_id ON loras(set_id);
 CREATE INDEX IF NOT EXISTS idx_loras_base_model_id ON loras(base_model_id);

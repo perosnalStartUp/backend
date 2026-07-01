@@ -107,10 +107,11 @@ def db_ids() -> Iterator[dict[str, UUID]]:
                 base_model_id,
                 version,
                 lora_name,
+                display_version,
                 lora_status,
                 save_path
             )
-            values ($1, $2, $3, 1, $4, 'succeed', $5)
+            values ($1, $2, $3, 1, $4, $4, 'succeed', $5)
             """,
             ids["lora_id"],
             ids["set_id"],

@@ -333,6 +333,7 @@ workspaces
 voice_lora_sets
 - id
 - user_id FK user_profiles.id
+- active_lora_id nullable FK loras.id
 - set_name
 - set_status
 - created_at
@@ -344,6 +345,7 @@ voice_lora_sets
 - 这是用户可见的 voice/style 容器。
 - 一个用户可以有多个 set。
 - 一个 set 可以有多个 `loras` versions。
+- `active_lora_id` 指向当前激活的 LoRA version；API 对外返回为 `activeVersionId`。
 - `set_status` 取值为 `active`, `inactive`, `deleted`。
 
 ## 7.4 `models`

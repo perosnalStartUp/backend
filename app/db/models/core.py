@@ -98,6 +98,11 @@ class VoiceLoraSet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ForeignKey("user_profiles.id", ondelete="CASCADE"),
         nullable=False,
     )
+    active_lora_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("loras.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     set_name: Mapped[str] = mapped_column(Text, nullable=False)
     set_status: Mapped[str] = mapped_column(Text, default="active", nullable=False)
 
@@ -108,7 +113,11 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         CheckConstraint("version > 0", name="loras_version_positive"),
         CheckConstraint("length(trim(lora_name)) > 0", name="loras_name_not_blank"),
         CheckConstraint(
-            "lora_status IN ('training', 'succeed', 'error', 'deleted')",
+            "length(trim(display_version)) > 0",
+            name="loras_display_version_not_blank",
+        ),
+        CheckConstraint(
+            "lora_status IN ('created', 'training', 'succeed', 'error', 'canceled', 'deleted')",
             name="loras_status_valid",
         ),
         UniqueConstraint("set_id", "version", name="loras_set_version_unique"),
@@ -129,7 +138,8 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     base_model_name: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     lora_name: Mapped[str] = mapped_column(Text, nullable=False)
-    lora_status: Mapped[str] = mapped_column(Text, default="training", nullable=False, index=True)
+    display_version: Mapped[str] = mapped_column(Text, nullable=False)
+    lora_status: Mapped[str] = mapped_column(Text, default="created", nullable=False, index=True)
     description: Mapped[str | None] = mapped_column(Text)
     save_path: Mapped[str | None] = mapped_column(Text)
 
