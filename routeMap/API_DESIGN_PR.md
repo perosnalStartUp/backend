@@ -785,8 +785,45 @@ Request:
 
 Important:
 
-- do not let frontend decide final `generatedVersion`;
-- backend computes `V2`, `V2-1`, `V2-2`.
+- version display text is user-editable text, not a trusted numeric identifier;
+- frontend may suggest a default label such as `V1` / `V2`, but backend stores the final
+  display label and a separate internal ordering value;
+- creating a version makes it visible immediately in a non-usable pre-training state
+  such as `created` / `draft`;
+- the version cannot be activated or used for chat until training succeeds.
+
+### `POST /api/v1/styles/{styleId}/versions/{versionId}/training-jobs`
+
+Submit an existing style version to the GPU training service.
+
+Request:
+
+```json
+{
+  "sourceUploadBatchId": "upload_batch_123"
+}
+```
+
+Response:
+
+```json
+{
+  "data": {
+    "jobId": "job_789",
+    "gpuJobId": "gpu_job_456",
+    "status": "training"
+  }
+}
+```
+
+Important:
+
+- creating the style/version and submitting GPU training are separate operations;
+- after GPU accepts the job, backend stores the returned `gpuJobId`;
+- `training_jobs.status` becomes `training`;
+- the linked `loras.lora_status` becomes `training`;
+- source file contents are deleted from backend-controlled storage after training reaches
+  success, failure, or cancel; only source metadata remains in DB.
 
 ### `POST /api/v1/styles/{styleId}/versions/{versionId}/activate`
 
@@ -814,18 +851,32 @@ Response:
 }
 ```
 
+Important:
+
+- only active training jobs can be canceled;
+- `training_jobs.status` becomes `canceled`;
+- linked `loras.lora_status` becomes `canceled`;
+- canceled versions remain visible in version history but cannot be activated or used for chat.
+
 ### `DELETE /api/v1/styles/{styleId}/versions/{versionId}`
 
 Rule:
 
-- reject deleting active version unless explicitly allowed by product
+- delete is a soft delete: set the LoRA/version status to `deleted`;
+- reject deleting the active version until another succeeded version is activated or the active
+  pointer is cleared by an explicit product flow;
+- if any chat references the version, do not physically delete the row because historical chats
+  still need a stable model/style reference;
+- soft-deleted versions are hidden from normal selectors and cannot be activated or used for chat.
 
 ### `DELETE /api/v1/styles/{styleId}`
 
 Rule:
 
-- either hard delete only empty styles, or soft delete style and all versions
-- backend behavior must be explicit
+- delete is a soft delete: set `voice_lora_sets.set_status = 'deleted'`;
+- associated versions should be hidden from normal style/version lists;
+- physical deletion is not part of the MVP API because chats may reference historical LoRA
+  versions through `chats.lora_id`.
 
 ## 5.7 Source Upload
 
@@ -911,7 +962,8 @@ After the training flow completes, uploaded file content can be deleted. The MVP
 | Save output | `POST /outputs { id }` | no backend persistence for MVP; frontend downloads md view |
 | Styles list | returns nested versions implicitly | summary list only |
 | Style create/version | metadata only | upload temporary files, then use `sourceFileListId` |
-| Generated version | provided by frontend | owned by backend |
+| Version display label | frontend-generated label | user-editable text with backend storage and internal ordering |
+| Style/version delete | unspecified | soft delete to preserve chat references |
 
 ## 7. Backend Implementation Priority
 

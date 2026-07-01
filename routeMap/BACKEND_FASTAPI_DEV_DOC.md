@@ -386,10 +386,14 @@ loras
 说明：
 
 - LoRA row 是前端可见的版本记录。
-- `lora_status` 取值为 `training`, `succeed`, `error`, `deleted`。
-- 训练中或失败的 row 也可以存在，方便前端展示状态和文件列表。
+- `lora_status` 取值为 `created`, `training`, `succeed`, `error`, `canceled`, `deleted`。
+- `created` 表示 version 已创建但还没有提交 GPU training job。
+- 训练中、失败、取消的 row 也可以存在，方便前端展示状态和文件列表。
+- 只有 `succeed` 的 row 可以被激活、选中用于 chat generation。
 - `save_path` 只在训练成功后指向 adapter artifact。
 - `(set_id, version)` 唯一。
+- 用户可见的 version label 是 text，可由用户编辑；frontend 可以建议 `V1` / `V2`
+  作为默认值，但业务不能依赖 label 做排序或唯一逻辑。
 
 ## 7.6 `source_file_lists`
 
@@ -455,8 +459,11 @@ training_jobs
 
 - 前端主要读取 training status。
 - 失败训练可以保留 `loras.lora_status=error`。
+- 取消训练应写入 `training_jobs.status=canceled`，并同步
+  `loras.lora_status=canceled`。
 - 失败原因写入 `training_jobs.error_message`。
-- 如果训练失败且文件仍未删除，可以 retry；如果文件已删除，新的训练/version 需要重新上传。
+- 训练成功、失败或取消后，backend-controlled storage 中的 source file 内容都应删除；
+  DB 只保留 source file metadata。新的训练/version 需要重新上传 source 文件。
 
 ## 7.9 `chats`
 
@@ -1080,12 +1087,13 @@ summary + recent messages + current input
 
 推荐实现：
 
-1. 先走 source upload；
-2. backend 创建 `source_file_lists` 和 `source_files`；
-3. 创建 style profile；
-4. 同时创建第一版 LoRA `V1`；
-5. 生成 `training_jobs` row；
-6. training 结束后可以删除上传文件内容，但保留 LoRA info 所需的轻量文件列表。
+1. 先走 source upload staging/batch；
+2. backend 创建 style profile；
+3. 同时创建第一版 LoRA，状态为 `created`；
+4. 将 upload batch 绑定为该 LoRA 的 `source_file_lists` / `source_files` metadata；
+5. 由独立 training endpoint 提交 GPU training job；
+6. GPU 返回 job id 后生成/更新 `training_jobs` row；
+7. training 成功、失败或取消后删除 source file 内容，只保留 LoRA info 所需的轻量文件列表。
 
 ## 10.15 获取版本列表
 
@@ -1096,7 +1104,7 @@ summary + recent messages + current input
   {
     "id": "ver_1",
     "styleProfileId": "style_1",
-    "generatedVersion": "V1",
+    "displayVersion": "V1",
     "shortDescription": "Original voice",
     "baseModelId": "qwen7b-v1",
     "status": "active",
@@ -1112,19 +1120,29 @@ summary + recent messages + current input
 
 ## 10.16 创建新版本
 
-当前 frontend 会算一次 `generatedVersion`，但 backend 不应信任它。
+当前 frontend 可以给出 version label 的默认建议，但最终保存的是用户可编辑 text。
 
 backend 规则：
 
-- `basedOnVersionId = null` 且无版本时 -> `V1`
-- 基于 `V1` 创建下一版 -> `V2`
-- 若 `V2` + 相同描述已存在 -> `V2-1`
-- 再冲突 -> `V2-2`
+- backend 保留内部 `version` integer 用于排序；
+- API 使用 `displayVersion` 表示用户可见、可编辑的版本 label；
+- frontend 可以基于已有版本建议 `V1` / `V2`；
+- 创建 version 后初始状态为 `created`，不能激活或用于 chat；
+- 提交 GPU training job 成功后，状态进入 `training`。
 
-也就是说：
+## 10.16.1 提交版本训练任务
 
-- frontend 可以显示预估版本号；
-- backend 才是最终版本号生成者。
+`POST /api/v1/styles/{style_id}/versions/{version_id}/training-jobs`
+
+backend 行为：
+
+1. 校验 style/version 属于当前用户；
+2. 校验 version 处于 `created` 或允许重试的失败状态；
+3. 校验 source upload batch 已完成；
+4. 调用 GPU training service；
+5. 保存 GPU 返回的 `gpu_job_id`；
+6. 写入 `training_jobs.status=training`；
+7. 同步 `loras.lora_status=training`。
 
 ## 10.17 激活版本
 
@@ -1134,18 +1152,37 @@ backend 行为：
 
 1. 校验版本属于当前用户；
 2. 校验 `lora_status` 可用；
-3. 将前端选择的 chat/workspace 指向该 `lora_id`；
-4. backend generation 时再次校验 LoRA base model 和 chat model 匹配。
+3. 只有 `succeed` 的 LoRA 版本可激活；
+4. 将 style profile 的 active version pointer 指向该 `lora_id`；
+5. backend generation 时再次校验 LoRA base model、version 和 chat model 匹配。
 
 ## 10.18 取消训练任务
 
-只有 `pending/training` 可取消。
+只有已提交 GPU 的 `training` job 可取消。
 
 backend 行为：
 
-1. 标记 `training_jobs.status = error` 或 `canceled`
-2. 同步 `loras.lora_status = error`
+1. 标记 `training_jobs.status = canceled`
+2. 同步 `loras.lora_status = canceled`
 3. 若外部训练平台已发起，调用 provider cancel
+4. 删除 backend-controlled storage 中的 source file 内容，只保留 DB metadata
+
+## 10.19 删除 Style / Version
+
+删除采用软删除，不做物理删除。
+
+原因：
+
+- `chats.lora_id` 会引用历史 LoRA version；
+- 如果物理删除 LoRA row，会破坏历史 chat 的模型/风格引用；
+- 软删除可以让普通列表隐藏记录，同时保留审计和历史上下文。
+
+backend 行为：
+
+1. 删除 version：设置 `loras.lora_status=deleted`；
+2. 删除 style：设置 `voice_lora_sets.set_status=deleted`；
+3. active version 不能直接删除，除非先切换 active version 或显式清空 active pointer；
+4. `deleted` version/style 不出现在普通选择器中，也不能用于 chat generation。
 
 ---
 
