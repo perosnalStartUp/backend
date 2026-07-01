@@ -2,16 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_auth_service
+from app.api.deps import get_account_service, get_auth_service, get_current_user
 from app.core.config import get_settings
 from app.core.security import SessionRecord
 from app.db.models.core import Profile
 from app.main import app
+from app.services.account_service import AccountPlan, AccountSettingsResult
 from app.services.auth_service import AuthResult, AuthSession
+
+USER_ID = uuid4()
 
 
 @dataclass
@@ -31,6 +34,20 @@ class FakeAuthService:
         self.logout_called_with = token
 
 
+@dataclass
+class FakeAccountService:
+    settings_called_with: UUID | None = None
+    update_payload: dict[str, object] | None = None
+
+    def get_settings(self, *, user: Profile) -> AccountSettingsResult:
+        self.settings_called_with = user.id
+        return make_account_settings(name=user.name or "")
+
+    async def update_profile(self, *, user_id: UUID, name: str) -> AccountSettingsResult:
+        self.update_payload = {"user_id": user_id, "name": name}
+        return make_account_settings(name=name)
+
+
 def make_auth_result(*, email: str, token: str, max_age_seconds: int) -> AuthResult:
     user_id = uuid4()
     now = datetime.now(UTC)
@@ -48,8 +65,41 @@ def make_auth_result(*, email: str, token: str, max_age_seconds: int) -> AuthRes
     )
 
 
+def make_account_settings(*, name: str = "Eric") -> AccountSettingsResult:
+    return AccountSettingsResult(
+        email="user@example.com",
+        name=name,
+        current_plan="free",
+        plans=[
+            AccountPlan(id="free", name="Free beta", status="current"),
+            AccountPlan(
+                id="light",
+                name="Light",
+                status="disabled",
+                disabled_reason="Coming soon",
+            ),
+            AccountPlan(
+                id="heavy",
+                name="Heavy",
+                status="disabled",
+                disabled_reason="Coming soon",
+            ),
+        ],
+    )
+
+
 def override_auth_service(fake_service: FakeAuthService) -> None:
     app.dependency_overrides[get_auth_service] = lambda: fake_service
+
+
+def override_account_service(fake_service: FakeAccountService) -> None:
+    app.dependency_overrides[get_current_user] = lambda: Profile(
+        id=USER_ID,
+        email="user@example.com",
+        name="Eric",
+        plan="free",
+    )
+    app.dependency_overrides[get_account_service] = lambda: fake_service
 
 
 def clear_overrides() -> None:
@@ -146,3 +196,92 @@ def test_auth_alias_is_not_registered() -> None:
     response = client.post("/api/v1/auth/logout")
 
     assert response.status_code == 404
+
+
+def test_get_user_account_settings_returns_current_user_account() -> None:
+    fake_service = FakeAccountService()
+    override_account_service(fake_service)
+    client = TestClient(app)
+
+    response = client.get("/api/v1/user/account/settings")
+
+    clear_overrides()
+    assert response.status_code == 200
+    assert response.json() == {
+        "email": "user@example.com",
+        "name": "Eric",
+        "subscription": {
+            "currentPlan": "free",
+            "plans": [
+                {"id": "free", "name": "Free beta", "status": "current", "disabledReason": None},
+                {
+                    "id": "light",
+                    "name": "Light",
+                    "status": "disabled",
+                    "disabledReason": "Coming soon",
+                },
+                {
+                    "id": "heavy",
+                    "name": "Heavy",
+                    "status": "disabled",
+                    "disabledReason": "Coming soon",
+                },
+            ],
+        },
+    }
+    assert fake_service.settings_called_with == USER_ID
+
+
+def test_update_user_account_profile_returns_full_account() -> None:
+    fake_service = FakeAccountService()
+    override_account_service(fake_service)
+    client = TestClient(app)
+
+    response = client.patch("/api/v1/user/account/profile", json={"name": "Eric Li"})
+
+    clear_overrides()
+    assert response.status_code == 200
+    assert response.json()["name"] == "Eric Li"
+    assert response.json()["subscription"]["currentPlan"] == "free"
+    assert fake_service.update_payload == {"user_id": USER_ID, "name": "Eric Li"}
+
+
+def test_account_settings_requires_session() -> None:
+    client = TestClient(app)
+
+    response = client.get("/api/v1/user/account/settings")
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_update_account_profile_requires_session() -> None:
+    client = TestClient(app)
+
+    response = client.patch("/api/v1/user/account/profile", json={"name": "Eric Li"})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_update_account_profile_requires_name_field() -> None:
+    fake_service = FakeAccountService()
+    override_account_service(fake_service)
+    client = TestClient(app)
+
+    response = client.patch("/api/v1/user/account/profile", json={})
+
+    clear_overrides()
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert fake_service.update_payload is None
+
+
+def test_legacy_account_routes_are_not_registered() -> None:
+    client = TestClient(app)
+
+    settings_response = client.get("/api/v1/account/settings")
+    profile_response = client.patch("/api/v1/account/profile", json={"name": "Eric Li"})
+
+    assert settings_response.status_code == 404
+    assert profile_response.status_code == 404

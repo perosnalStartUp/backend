@@ -5,10 +5,18 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response
 from starlette import status
 
-from app.api.deps import get_auth_service
+from app.api.deps import get_account_service, get_auth_service, get_current_user
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
+from app.db.models.core import Profile
+from app.schemas.account import (
+    AccountSettings,
+    SubscriptionPlan,
+    SubscriptionSummary,
+    UpdateAccountProfileRequest,
+)
 from app.schemas.auth import AuthResponse, AuthUser, LoginRequest, LogoutResponse, RegisterRequest
+from app.services.account_service import AccountService, AccountSettingsResult
 from app.services.auth_service import AuthResult, AuthService
 
 router = APIRouter(tags=["user"])
@@ -38,6 +46,25 @@ def to_auth_response(auth_result: AuthResult) -> AuthResponse:
     return AuthResponse(
         user=AuthUser(id=auth_result.user.id, email=auth_result.user.email),
         requiresEmailVerification=False,
+    )
+
+
+def to_account_settings(result: AccountSettingsResult) -> AccountSettings:
+    return AccountSettings(
+        email=result.email,
+        name=result.name,
+        subscription=SubscriptionSummary(
+            currentPlan=result.current_plan,
+            plans=[
+                SubscriptionPlan(
+                    id=plan.id,
+                    name=plan.name,
+                    status=plan.status,
+                    disabledReason=plan.disabled_reason,
+                )
+                for plan in result.plans
+            ],
+        ),
     )
 
 
@@ -144,3 +171,21 @@ async def user_logout(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> LogoutResponse:
     return await logout_handler(request, response, auth_service, settings)
+
+
+@router.get("/user/account/settings", response_model=AccountSettings)
+async def get_user_account_settings(
+    current_user: Annotated[Profile, Depends(get_current_user)],
+    account_service: Annotated[AccountService, Depends(get_account_service)],
+) -> AccountSettings:
+    return to_account_settings(account_service.get_settings(user=current_user))
+
+
+@router.patch("/user/account/profile", response_model=AccountSettings)
+async def update_user_account_profile(
+    payload: UpdateAccountProfileRequest,
+    current_user: Annotated[Profile, Depends(get_current_user)],
+    account_service: Annotated[AccountService, Depends(get_account_service)],
+) -> AccountSettings:
+    result = await account_service.update_profile(user_id=current_user.id, name=payload.name)
+    return to_account_settings(result)

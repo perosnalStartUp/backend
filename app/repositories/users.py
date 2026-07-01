@@ -25,3 +25,11 @@ class UserRepository:
         self.session.add(profile)
         await self.session.flush()
         return profile
+
+    async def update_name(self, *, user_id: UUID, name: str) -> Profile | None:
+        profile = await self.get_by_id(user_id)
+        if profile is None:
+            return None
+        profile.name = name
+        await self.session.flush()
+        return profile
