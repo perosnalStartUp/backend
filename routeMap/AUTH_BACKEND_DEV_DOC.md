@@ -21,18 +21,19 @@ The backend owns email/password auth for MVP.
 
 ### Database
 
-The existing `profiles` table now supports backend-owned password auth:
+The final SQL schema uses `user_profiles` for backend-owned password auth:
 
 ```text
-profiles.password_hash text nullable
+user_profiles.password_hash text nullable
 ```
 
-Implementation files:
+Relevant files:
 
-- `app/db/models/core.py`
-- `alembic/versions/20260630_0003_add_profile_password_hash.py`
+- Final SQL: `app/migrition/DB_design/sql/01_identity.sql`
+- ORM model: `app/db/models/core.py`
+- Alembic baseline: `alembic/versions/20260701_0001_final_mvp_schema.py`
 
-The column is nullable so existing profile rows and future external-auth rows can coexist without
+The column is nullable so profile rows and future external-auth rows can coexist without
 requiring a backend password.
 
 ### API
@@ -145,10 +146,7 @@ Cookie behavior:
 - In-memory sessions do not work reliably across multiple workers or multiple machines.
 - Logout only revokes the current process's in-memory session.
 - There is no "logout all devices" support until sessions move to Redis or Postgres.
-- `routeMap/DATABASE_SCHEMA.md` describes a final MVP schema, but the currently implemented ORM
-  still uses the earlier `profiles`, `projects`, `style_profiles`, and related table names.
-  Auth implementation should target the existing `profiles` table unless the broader schema is
-  intentionally migrated first.
+- Final schema docs, ORM, and Alembic target `user_profiles`.
 - Existing docs previously mentioned Supabase Auth as an option. The current MVP direction is
   backend-owned email/password auth with bcrypt.
 
@@ -164,7 +162,7 @@ Current tests cover:
 
 Still useful to add when DB-backed integration tests exist:
 
-- Register creates a profile with a non-plaintext `password_hash`.
+- Register creates a `user_profiles` row with a non-plaintext `password_hash`.
 - Duplicate email register fails.
 - Login with wrong password fails with a generic error.
 - Expired sessions are rejected and removed from the store.

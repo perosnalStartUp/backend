@@ -1,6 +1,6 @@
 # 数据库迁移工作流
 
-Date: 2026-06-18
+Date: 2026-07-01
 
 ## 目标
 
@@ -79,4 +79,42 @@ EC2 上的 `$EC2_APP_DIR/.env` 需要包含生产或 cloud database 的 `DATABAS
 
 ## 当前状态
 
-当前仓库还没有业务 ORM model，所以 `alembic/versions/20260618_0001_baseline.py` 是空 baseline。后续真正新增表时，应通过 `scripts/new_migration.sh` 生成新的 revision。
+当前 Alembic baseline 已改为 final MVP schema：
+
+```text
+alembic/versions/20260701_0001_final_mvp_schema.py
+```
+
+这份 migration 与 `app/migrition/DB_design/sql/*.sql` 的最终 10-table schema 对齐：
+
+```text
+user_profiles
+workspaces
+voice_lora_sets
+models
+loras
+source_file_lists
+source_files
+training_jobs
+chats
+messages
+```
+
+旧的 `profiles` / `projects` / `base_models` / `style_profiles` / `outputs` 方向的 migration
+已经不再是当前 schema 来源。
+
+当前开发数据库已经存在 final SQL tables，因此本地对齐方式是：
+
+```bash
+set -a && source .env && set +a
+alembic stamp head
+```
+
+这只写入 `alembic_version=20260701_0001`，不会重复创建表。新环境或空数据库则正常执行：
+
+```bash
+set -a && source .env && set +a
+scripts/migrate.sh
+```
+
+后续 schema 改动应在这个 baseline 之上通过 `scripts/new_migration.sh` 生成新的 revision。

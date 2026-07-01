@@ -11,6 +11,7 @@ from app.core.errors import AppError
 from app.db.models.core import Profile
 from app.db.session import get_db_session
 from app.services.auth_service import AuthService
+from app.services.workspace_service import WorkspaceService
 
 
 def get_auth_service(
@@ -18,6 +19,12 @@ def get_auth_service(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AuthService:
     return AuthService(db, settings)
+
+
+def get_workspace_service(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> WorkspaceService:
+    return WorkspaceService(db)
 
 
 async def get_current_user(

@@ -1,322 +1,378 @@
 # Backend Database Schema
 
-Date: 2026-06-30
+Date: 2026-07-01
 
-This document records the final MVP database design. The visual design reference is:
+This document records the final MVP database design. The authoritative source is the SQL schema in:
 
+- [SQL README](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/README.md)
+- [00_extensions.sql](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/00_extensions.sql)
+- [01_identity.sql](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/01_identity.sql)
+- [02_model_catalog.sql](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/02_model_catalog.sql)
+- [03_lora_training.sql](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/03_lora_training.sql)
+- [04_workspace_chat.sql](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/04_workspace_chat.sql)
 - [mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/mvp_database_design.png)
-- [DB SQL README](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/README.md)
 
-This design has exactly 10 product tables:
+If generated ORM models, Alembic migrations, route docs, or API implementation disagree with these
+SQL files, fix the code/docs to match the SQL 10-table MVP schema.
+
+## 1. Final MVP Tables
+
+The final MVP schema has exactly 10 product tables:
 
 ```text
-user_profile
-work_space_sets
+user_profiles
+workspaces
 voice_lora_sets
 models
 loras
-sourceFiles_list
-sourceFiles
-training
-chats/session
+source_file_lists
+source_files
+training_jobs
+chats
 messages
 ```
 
-If ORM models, Alembic migrations, or API implementation disagree with this document, treat this
-document and the PNG design as authoritative for the MVP.
+Naming is normalized from whiteboard terms to PostgreSQL snake_case plurals:
 
-## 1. Final MVP Design Decision
+```text
+user_profile      -> user_profiles
+work_space sets   -> workspaces
+voice/lora sets   -> voice_lora_sets
+sourceFiles list  -> source_file_lists
+sourceFiles       -> source_files
+training          -> training_jobs
+chats/session     -> chats
+```
 
-The backend schema should stay lightweight for the current startup phase. The goal is to support:
+Shared SQL helpers:
 
-- account/profile settings;
-- workspaces/projects;
-- chat sessions and message history;
-- base model catalog;
-- user voice/LoRA sets;
-- LoRA version records;
-- temporary source file uploads for training;
-- GPU training job status.
-
-The current product decision is:
-
-- uploaded source files are training inputs, not durable product assets;
-- after a training flow completes, source file content may be deleted;
-- the database may keep lightweight file-list records needed by the LoRA info UI;
-- no `paired_dataset_items` table is required for MVP;
-- no `outputs` table is required for MVP because markdown download is handled by the frontend from the current message/output view;
-- base model changes or source updates create a new LoRA version, for example `LoRA A V1 -> LoRA A V2`.
-
-This differs from the earlier heavier design, which assumed durable paired datasets and automatic retraining without requiring users to re-upload source files.
+- `pgcrypto` extension for `gen_random_uuid()`.
+- `set_updated_at()` trigger function for tables with `updated_at`.
 
 ## 2. Core Tables
 
-### 2.1 `user_profile`
+### 2.1 `user_profiles`
 
-App-level user profile.
+Identity and account profile.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uuid
-name
-email
-password_hash nullable
-plan
-create_time
-update_time
+id uuid PK default gen_random_uuid()
+email text not null unique
+name text nullable
+password_hash text nullable
+plan text not null default 'free'
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
 ```
+
+Constraints and triggers:
+
+- `email` must not be blank.
+- `plan` must not be blank.
+- `trg_user_profiles_updated_at` maintains `updated_at`.
 
 Notes:
 
-- If Supabase Auth is used, do not store passwords here.
-- If backend owns auth, store only `password_hash`, never plaintext passwords.
-- `user_profile 1:n work_space_sets`.
-- `user_profile 1:n voice_lora_sets`.
+- If Supabase Auth owns authentication, `password_hash` should stay `NULL`.
+- If backend owns auth, store only a password hash, never plaintext.
 
-### 2.2 `work_space_sets`
+### 2.2 `models`
 
-Workspace/project grouping for chats.
+Base model catalog used by generation and LoRA training.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uid_workspace
-uuid FK
-workspace_name
-desc
-create_time
+id uuid PK default gen_random_uuid()
+model_name text not null unique
+provider_model_id text nullable
+max_content integer nullable
+max_output integer nullable
+model_status text not null default 'active'
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
 ```
 
-Relationship:
+Constraints and triggers:
+
+- `model_name` must not be blank.
+- `model_status` must be `active` or `inactive`.
+- `max_content` and `max_output` must be positive when present.
+- `trg_models_updated_at` maintains `updated_at`.
+
+Relationships:
 
 ```text
-user_profile 1:n work_space_sets
-work_space_sets 1:n chats/session
+models 1:n loras
+models 1:n training_jobs
+models 1:n chats
 ```
 
 ### 2.3 `voice_lora_sets`
 
-User-visible voice/style container. One user can own multiple voice/style sets.
+User-visible voice/style container.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uid_set
-uuid FK
-set_name
-set_status
+id uuid PK default gen_random_uuid()
+user_id uuid not null FK user_profiles.id on delete cascade
+set_name text not null
+set_status text not null default 'active'
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
 ```
 
-Relationship:
+Constraints and triggers:
+
+- `set_name` must not be blank.
+- `set_status` must be `active`, `inactive`, or `deleted`.
+- `(user_id, set_name)` is unique.
+- `trg_voice_lora_sets_updated_at` maintains `updated_at`.
+
+Relationships:
 
 ```text
-user_profile 1:n voice_lora_sets
+user_profiles 1:n voice_lora_sets
 voice_lora_sets 1:n loras
 ```
 
-### 2.4 `models`
+### 2.4 `loras`
 
-Base model catalog used by generation and training.
+LoRA version record. A row can represent a version that is training, succeeded, failed, or deleted.
 
-Suggested fields:
-
-```text
-uid_model
-model_name
-max_content
-max_output
-```
-
-Relationship:
+SQL fields:
 
 ```text
-models 1:n loras
-chats/session n:1 models
+id uuid PK default gen_random_uuid()
+set_id uuid not null FK voice_lora_sets.id on delete cascade
+base_model_id uuid not null FK models.id on delete restrict
+base_model_name text nullable
+version integer not null
+lora_name text not null
+lora_status text not null default 'training'
+description text nullable
+save_path text nullable
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
 ```
 
-Notes:
+Constraints, indexes, and triggers:
 
-- Business logic should use `uid_model` / `uid_base_model` as the durable reference.
-- `base_model_name` in other tables should be treated as display-only duplication if kept.
+- `version` must be positive.
+- `lora_name` must not be blank.
+- `lora_status` must be `training`, `succeed`, `error`, or `deleted`.
+- `(set_id, version)` is unique.
+- Indexes exist on `set_id`, `base_model_id`, and `lora_status`.
+- `trg_loras_updated_at` maintains `updated_at`.
 
-### 2.5 `loras`
-
-User-visible LoRA version record. A row can represent a LoRA version that is training, failed, or ready.
-
-Suggested fields:
-
-```text
-uid_lora
-uid_set FK
-base_model_name
-uid_base_model FK
-version
-lora_name
-lora_status
-desc
-save_path
-create_time
-update_time
-```
-
-Relationship:
+Relationships:
 
 ```text
 voice_lora_sets 1:n loras
 models 1:n loras
-loras 1:1 sourceFiles_list
-loras 1:0/1 training
-chats/session n:1 loras
+loras 1:0/1 source_file_lists
+loras 1:0/1 training_jobs
+chats n:1 loras
 ```
 
 Notes:
 
-- `lora_status` should cover at least `training`, `succeed`, and `error`.
-- A failed or still-training LoRA row may exist so the frontend can show status and the associated file list in the LoRA info view.
-- `save_path` points to the trained adapter artifact when training succeeds.
-- The SQL implementation represents the LoRA/file-list 1:1 relation with `source_file_lists.lora_id`, not a duplicate `loras.uid_file_list`, to avoid circular foreign keys.
+- `save_path` points to the adapter artifact after successful training.
+- A failed or still-training row may exist so frontend can show status and file-list history.
 
-### 2.6 `sourceFiles_list`
+### 2.5 `source_file_lists`
 
-A file batch attached to a LoRA version for frontend display and training traceability.
+A file batch attached to a LoRA version. A LoRA has at most one file batch.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uid_file_list
-uid_lora FK
-upload_time
-counts
+id uuid PK default gen_random_uuid()
+lora_id uuid not null unique FK loras.id on delete cascade
+upload_time timestamptz not null default now()
+file_count integer not null default 0
 ```
 
-Relationship:
+Constraints:
+
+- `file_count` must be nonnegative.
+
+Relationships:
 
 ```text
-loras 1:1 sourceFiles_list
-sourceFiles_list 1:n sourceFiles
+loras 1:0/1 source_file_lists
+source_file_lists 1:n source_files
 ```
+
+### 2.6 `source_files`
+
+Per-file metadata for a LoRA training batch.
+
+SQL fields:
+
+```text
+id uuid PK default gen_random_uuid()
+file_list_id uuid not null FK source_file_lists.id on delete cascade
+file_name text not null
+file_path_local text nullable
+file_path_server text nullable
+file_size bigint nullable
+file_status text not null default 'uploaded'
+upload_time timestamptz not null default now()
+deleted_at timestamptz nullable
+```
+
+Constraints and indexes:
+
+- `file_name` must not be blank.
+- `file_size` must be nonnegative when present.
+- `file_status` must be `uploaded`, `deleted`, or `error`.
+- Index exists on `file_list_id`.
 
 Notes:
 
-- This is intentionally attached to `loras` because the frontend LoRA info page needs to show which files were used for that LoRA version.
-- It should not be treated as a durable training dataset.
+- Uploaded source files are training inputs, not durable product assets.
+- File contents may be deleted after training while metadata remains for LoRA info UI.
 
-### 2.7 `sourceFiles`
-
-Per-file records for a LoRA's uploaded training batch.
-
-Suggested fields:
-
-```text
-uid_file
-uid_file_list FK
-file_name
-file_path_local
-file_path_server
-file_size
-upload_time
-files
-```
-
-Notes:
-
-- File contents are temporary and may be deleted after the training flow completes.
-- The table exists to support upload/training flow and the LoRA info UI, not long-term retraining.
-- If file paths are deleted after training, application code must not assume `file_path_local` or `file_path_server` remains downloadable.
-
-### 2.8 `training`
+### 2.7 `training_jobs`
 
 GPU training job status record.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uid_training
-uid_lora FK
-uid_model FK
-gpu_job
-training_log_path
-create_time
-end_time
-training_cost
-status
+id uuid PK default gen_random_uuid()
+lora_id uuid not null unique FK loras.id on delete cascade
+model_id uuid not null FK models.id on delete restrict
+gpu_job_id text nullable
+training_log_path text nullable
+training_cost numeric(12, 4) nullable
+status text not null default 'training'
+error_message text nullable
+created_at timestamptz not null default now()
+ended_at timestamptz nullable
 ```
 
-Status values:
+Constraints and indexes:
+
+- `status` must be `training`, `succeed`, `error`, or `canceled`.
+- `training_cost` must be nonnegative when present.
+- Indexes exist on `model_id` and `status`.
+
+Relationships:
 
 ```text
-succeed
-training
-error
-```
-
-Relationship:
-
-```text
-loras 1:0/1 training
-models 1:n training
+loras 1:0/1 training_jobs
+models 1:n training_jobs
 ```
 
 Notes:
 
-- Frontend only needs training status from this table.
-- A training failure can leave the LoRA row in `lora_status=error`.
-- Retry can reuse still-available temporary files during the same flow; after file deletion, a new training/version flow requires re-upload.
+- Failed jobs should record `error_message`.
+- API/job code should keep submissions idempotent at the service layer.
 
-### 2.9 `chats/session`
+### 2.8 `workspaces`
+
+Workspace/project grouping for chats.
+
+SQL fields:
+
+```text
+id uuid PK default gen_random_uuid()
+user_id uuid not null FK user_profiles.id on delete cascade
+workspace_name text not null
+description text nullable
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
+```
+
+Constraints and triggers:
+
+- `workspace_name` must not be blank.
+- `(user_id, workspace_name)` is unique.
+- `trg_workspaces_updated_at` maintains `updated_at`.
+
+Relationships:
+
+```text
+user_profiles 1:n workspaces
+workspaces 1:n chats
+```
+
+### 2.9 `chats`
 
 Chat session configuration.
 
-Suggested fields:
+SQL fields:
 
 ```text
-uid_chat
-uid_workspace FK
-title
-uid_model FK
-uid_lora FK
-summary_text
-create_time
+id uuid PK default gen_random_uuid()
+user_id uuid not null FK user_profiles.id on delete cascade
+workspace_id uuid not null FK workspaces.id on delete cascade
+title text not null
+model_id uuid not null FK models.id on delete restrict
+lora_id uuid not null FK loras.id on delete restrict
+summary_text text nullable
+created_at timestamptz not null default now()
+updated_at timestamptz not null default now()
 ```
 
-Relationship:
+Constraints, indexes, and triggers:
+
+- `title` must not be blank.
+- Indexes exist on `user_id`, `workspace_id`, `model_id`, and `lora_id`.
+- `trg_chats_updated_at` maintains `updated_at`.
+
+Relationships:
 
 ```text
-work_space_sets 1:n chats/session
-models 1:n chats/session
-loras 1:n chats/session
-chats/session 1:n messages
+user_profiles 1:n chats
+workspaces 1:n chats
+models 1:n chats
+loras 1:n chats
+chats 1:n messages
 ```
 
 Notes:
 
-- Generation should use the chat's selected `uid_model` and `uid_lora`.
-- Backend should validate that the selected LoRA was trained for the selected base model.
+- Generation resolves `model_id` and `lora_id` from `chats`.
+- Backend must validate the selected LoRA belongs to the selected base model.
+- `summary_text` is the MVP summary memory field. There is no separate `chat_summaries` table.
 
 ### 2.10 `messages`
 
 Chat history and generated markdown content.
 
-Suggested fields:
+SQL fields:
 
 ```text
-id_message PK auto-growth
-uid_session FK
-seq
-role
-content
-token_count
-create_time
+id bigserial PK
+chat_id uuid not null FK chats.id on delete cascade
+sequence_number integer not null
+role text not null
+content text not null
+token_count integer nullable
+created_at timestamptz not null default now()
 ```
+
+Constraints and indexes:
+
+- `sequence_number` must be positive.
+- `role` must be `system`, `user`, or `assistant`.
+- `token_count` must be nonnegative when present.
+- `(chat_id, sequence_number)` is unique.
+- Index exists on `(chat_id, created_at)`.
 
 Notes:
 
-- The generated assistant content lives here.
-- No separate `outputs` table is needed for MVP.
-- Markdown download is a frontend behavior using the current markdown view content.
+- Generated markdown lives in `messages.content`.
+- Markdown download is a frontend behavior using the current message content.
+- There is no `outputs` table in the MVP schema.
 
-## 3. Explicitly Excluded / Deferred Tables
+## 3. Explicitly Excluded Tables
 
 Do not implement these in the MVP schema:
 
@@ -332,38 +388,51 @@ user_subscriptions
 
 Rationale:
 
-- `paired_dataset_items` is only needed if the product promises retraining after deleting source files without asking the user to upload again.
-- `outputs` is unnecessary while generated markdown is stored as assistant messages and downloaded client-side.
-- prompt artifacts, separate chat prompt history, summaries, and subscription plan normalization are later-stage scaling concerns.
+- `paired_dataset_items` is deferred; uploaded source files are temporary training inputs.
+- `outputs` is unnecessary while generated markdown is stored in `messages.content`.
+- `training_prompt_artifacts`, `chat_agent_prompts`, and separate `chat_summaries` are later-stage
+  scaling concerns.
+- Subscription state is represented by `user_profiles.plan` in MVP.
 
 ## 4. Core Flows
 
 ### 4.1 Create / Train LoRA
 
 1. User creates or selects a `voice_lora_sets` row.
-2. Backend creates a `loras` row with the target `uid_base_model`, version, and `lora_status=training`.
-3. Backend creates `sourceFiles_list` and `sourceFiles` records for the uploaded files.
+2. Backend creates a `loras` row with target `base_model_id`, `version`, and
+   `lora_status='training'`.
+3. Backend creates one `source_file_lists` row for the LoRA and one or more `source_files` rows.
 4. Backend uploads temporary file content to the training process or temporary storage.
-5. Backend creates a `training` row and sends the job to the GPU service.
-6. On success, backend updates `loras.lora_status=succeed` and `loras.save_path`.
-7. On failure, backend updates `loras.lora_status=error` and `training.status=error`.
-8. Source file content may be deleted after the training flow completes.
+5. Backend creates a `training_jobs` row and sends the job to the GPU service.
+6. On success, backend updates `loras.lora_status='succeed'`, `loras.save_path`, and
+   `training_jobs.status='succeed'`.
+7. On failure, backend updates `loras.lora_status='error'`, `training_jobs.status='error'`, and
+   `training_jobs.error_message`.
+8. Source file content may be deleted after training while metadata rows remain.
 
-### 4.2 Generate
+### 4.2 Create Workspace / Chat
 
-1. Frontend sends prompt and `uid_chat`.
-2. Backend loads `chats/session`.
-3. Backend resolves selected `uid_model` and `uid_lora`.
+1. User creates a `workspaces` row.
+2. User creates a `chats` row under a workspace.
+3. The chat stores `model_id`, `lora_id`, and optional `summary_text`.
+4. Backend validates the selected LoRA matches the selected model before generation.
+
+### 4.3 Generate
+
+1. Frontend sends prompt and `chatId`.
+2. Backend loads `chats`.
+3. Backend resolves selected `models` and `loras`.
 4. Backend validates that the LoRA belongs to the same base model.
-5. Backend calls self-hosted vLLM with the selected LoRA adapter.
-6. Backend writes user and assistant entries to `messages`.
-7. Frontend renders assistant markdown and can download it directly.
+5. Backend builds memory from `chats.summary_text` plus recent `messages`.
+6. Backend calls self-hosted vLLM with the selected LoRA adapter.
+7. Backend writes user and assistant entries to `messages`.
+8. Frontend renders assistant markdown from `messages.content` and can download it directly.
 
-### 4.3 Update Source Files or Base Model
+### 4.4 Update Source Files or Base Model
 
 1. User uploads new files or selects a new base model.
 2. Backend creates a new `loras.version`.
-3. New source file batch and training job are attached to that LoRA version.
+3. A new `source_file_lists` batch and `training_jobs` row are attached to that LoRA version.
 4. Previous LoRA versions remain visible as historical versions unless deleted by product policy.
 
 ## 5. Design Boundary
@@ -371,4 +440,4 @@ Rationale:
 - Live inference path remains backend -> self-hosted vLLM + selected LoRA adapter.
 - No closed-source API should enter runtime generation.
 - No post-processing style rewriter model.
-- LoRA is the runtime artifact; source files are temporary training inputs in MVP.
+- LoRA is the runtime artifact; uploaded source files are temporary training inputs in MVP.

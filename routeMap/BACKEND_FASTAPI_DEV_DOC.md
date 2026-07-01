@@ -284,42 +284,45 @@ backend 行为建议：
 
 ## 7. 数据模型建议
 
-> 2026-06-30 update: MVP schema 已收敛为最终 10-table 设计，参考
+> 2026-07-01 update: MVP schema 以 SQL 文件为最终权威来源，参考
 > [DATABASE_SCHEMA.md](/Users/eric/Documents/starUp/personal_lora/small_backend/routeMap/DATABASE_SCHEMA.md)
-> 和 [mvp_database_design.png](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/mvp_database_design.png)。
+> 和 [DB SQL README](/Users/eric/Documents/starUp/personal_lora/small_backend/app/migrition/DB_design/sql/README.md)。
 >
-> 当前产品取舍：上传文件是临时训练输入，训练流程结束后可以删除文件内容；数据库只保留 LoRA info 页面需要的轻量文件列表。MVP 不保存 `paired_dataset_items`，也不建 `outputs` 表。
-> 如果当前 ORM/Alembic 与这 10 张表不一致，后续 PR0 应以本文档和 PNG 为准修正 ORM/Alembic。
+> 如果 ORM、Alembic、API 实现和 SQL 不一致，后续应修正代码匹配 SQL 的 10-table MVP schema。
+> SQL 中没有 `paired_dataset_items`、`outputs`、`training_prompt_artifacts`、
+> `chat_agent_prompts`、`chat_summaries`、subscription normalization tables。
 
-## 7.1 `user_profile`
+## 7.1 `user_profiles`
 
 ```text
-user_profile
-- uuid
-- name
+user_profiles
+- id
 - email
+- name
 - password_hash nullable
 - plan
-- create_time
-- update_time
+- created_at
+- updated_at
 ```
 
 说明：
 
 - 如果使用 Supabase Auth，不要存密码。
 - 如果 backend 自建 auth，只保存 `password_hash`。
-- `user_profile 1:n work_space_sets`。
-- `user_profile 1:n voice_lora_sets`。
+- `plan` 在 MVP 中直接存在 `user_profiles.plan`，不做 subscription 表拆分。
+- `user_profiles 1:n workspaces`。
+- `user_profiles 1:n voice_lora_sets`。
 
-## 7.2 `work_space_sets`
+## 7.2 `workspaces`
 
 ```text
-work_space_sets
-- uid_workspace
-- uuid FK
+workspaces
+- id
+- user_id FK user_profiles.id
 - workspace_name
-- desc
-- create_time
+- description
+- created_at
+- updated_at
 ```
 
 对应前端 projects/workspaces。
@@ -328,149 +331,166 @@ work_space_sets
 
 ```text
 voice_lora_sets
-- uid_set
-- uuid FK
+- id
+- user_id FK user_profiles.id
 - set_name
 - set_status
+- created_at
+- updated_at
 ```
 
 说明：
 
 - 这是用户可见的 voice/style 容器。
 - 一个用户可以有多个 set。
-- 一个 set 可以有多个 LoRA versions。
+- 一个 set 可以有多个 `loras` versions。
+- `set_status` 取值为 `active`, `inactive`, `deleted`。
 
 ## 7.4 `models`
 
 ```text
 models
-- uid_model
+- id
 - model_name
+- provider_model_id nullable
 - max_content
 - max_output
+- model_status
+- created_at
+- updated_at
 ```
 
 说明：
 
 - workspace generation 和 LoRA training 共用这张模型目录。
-- 业务逻辑使用 `uid_model`，不要依赖 display name 做关联。
+- 业务逻辑使用 `models.id`，不要依赖 display name 做关联。
+- `model_status` 取值为 `active`, `inactive`。
 
 ## 7.5 `loras`
 
 ```text
 loras
-- uid_lora
-- uid_set FK
-- uid_file_list FK
+- id
+- set_id FK voice_lora_sets.id
+- base_model_id FK models.id
 - base_model_name
-- uid_base_model FK
 - version
 - lora_name
 - lora_status
-- desc
+- description
 - save_path
-- create_time
-- update_time
+- created_at
+- updated_at
 ```
 
 说明：
 
 - LoRA row 是前端可见的版本记录。
-- `lora_status` 至少支持 `training`, `succeed`, `error`。
+- `lora_status` 取值为 `training`, `succeed`, `error`, `deleted`。
 - 训练中或失败的 row 也可以存在，方便前端展示状态和文件列表。
 - `save_path` 只在训练成功后指向 adapter artifact。
+- `(set_id, version)` 唯一。
 
-## 7.6 `sourceFiles_list`
+## 7.6 `source_file_lists`
 
 ```text
-sourceFiles_list
-- uid_file_list
-- uid_lora FK
+source_file_lists
+- id
+- lora_id FK loras.id unique
 - upload_time
-- counts
+- file_count
 ```
 
 说明：
 
 - 这是某个 LoRA version 对应的上传文件批次。
-- 设计上挂在 `loras` 下面，是因为 LoRA info 页面需要展示当时使用的文件。
+- SQL 设计上通过 `source_file_lists.lora_id` 挂在 `loras` 下。
 - 它不是 durable dataset。
 
-## 7.7 `sourceFiles`
+## 7.7 `source_files`
 
 ```text
-sourceFiles
-- uid_file
-- uid_file_list FK
+source_files
+- id
+- file_list_id FK source_file_lists.id
 - file_name
 - file_path_local
 - file_path_server
 - file_size
+- file_status
 - upload_time
-- files
+- deleted_at nullable
 ```
 
 说明：
 
 - 文件内容是临时训练输入，可以在训练流程结束后删除。
 - 如果文件已删除，代码不能假设 `file_path_local` / `file_path_server` 仍可下载。
+- `file_status` 取值为 `uploaded`, `deleted`, `error`。
 
-## 7.8 `training`
+## 7.8 `training_jobs`
 
 ```text
-training
-- uid_training
-- uid_lora FK
-- uid_model FK
-- gpu_job
+training_jobs
+- id
+- lora_id FK loras.id unique
+- model_id FK models.id
+- gpu_job_id
 - training_log_path
-- create_time
-- end_time
 - training_cost
 - status
+- error_message
+- created_at
+- ended_at
 ```
 
-`status` 建议：
+`status` 取值：
 
 - `training`
 - `succeed`
 - `error`
+- `canceled`
 
 说明：
 
 - 前端主要读取 training status。
 - 失败训练可以保留 `loras.lora_status=error`。
+- 失败原因写入 `training_jobs.error_message`。
 - 如果训练失败且文件仍未删除，可以 retry；如果文件已删除，新的训练/version 需要重新上传。
 
-## 7.9 `chats/session`
+## 7.9 `chats`
 
 ```text
-chats/session
-- uid_chat
-- uid_workspace FK
+chats
+- id
+- user_id FK user_profiles.id
+- workspace_id FK workspaces.id
 - title
-- uid_model FK
-- uid_lora FK
+- model_id FK models.id
+- lora_id FK loras.id
 - summary_text
-- create_time
+- created_at
+- updated_at
 ```
 
 说明：
 
-- generation 从 chat 解析 `uid_model` 和 `uid_lora`。
+- `chats` 是 SQL 中的 chat/session 最终表名。
+- generation 从 chat 解析 `model_id` 和 `lora_id`。
 - backend 必须校验所选 LoRA 的 base model 和 chat model 匹配。
+- `summary_text` 是 MVP summary memory 字段，不单独建 `chat_summaries` 表。
 
 ## 7.10 `messages`
 
 ```text
 messages
-- id_message PK auto-growth
-- uid_session FK
-- seq
+- id bigserial PK
+- chat_id FK chats.id
+- sequence_number
 - role
 - content
 - token_count
-- create_time
+- created_at
 ```
 
 说明：
@@ -478,6 +498,7 @@ messages
 - 所有 user / assistant 内容都写入 `messages`。
 - assistant 生成的 markdown 就存在 `messages.content`。
 - markdown 下载由前端当前 md view 完成，不需要 backend `outputs` 表。
+- `role` 取值为 `system`, `user`, `assistant`。
 
 ---
 
@@ -655,7 +676,7 @@ class MessageRead(BaseModel):
     id: str
     chat_id: str
     role: str
-    content_markdown: str
+    content: str
     sequence_number: int
     created_at: datetime
 
@@ -667,7 +688,7 @@ class MessageRead(BaseModel):
 - 但 backend schema 建议从第一版开始就预留完整上下文；
 - 兼容当前前端时，可以把缺失字段从 chat/project 默认配置中推导。
 - `MessageRead` 用于前端切换 chat 时读取历史消息；
-- MVP 不要求 `ChatSummaryRead` 或 `chat_summaries` 表。
+- MVP 不建 `chat_summaries` 表；summary 存在 `chats.summary_text`。
 
 ## 9.4 Style Schema
 
@@ -890,7 +911,7 @@ class CreateStyleVersionRequest(BaseModel):
 
 1. 若有 `chatId`，查 chat；
 2. 先写入一条 `user` message；
-3. 从 chat 解析 `uid_model/uid_lora`；
+3. 从 `chats` 解析 `model_id` 和 `lora_id`；
 4. 校验 LoRA 对应的 base model 和 chat model 一致；
 5. 读取最近 N 条 messages；
 6. 组装成：
@@ -922,7 +943,8 @@ backend 必须自己持久化 message history。
 
 ## 10.9 Summary Memory 方案
 
-MVP 可以先不建 `chat_summaries` 表，直接使用最近 N 条 messages。等对话明显变长后，再升级为：
+MVP 不建单独的 `chat_summaries` 表。先直接使用最近 N 条 messages；需要 summary 时，
+使用 `chats.summary_text` 加最近 N 条 messages：
 
 ```text
 summary + recent messages + current input
@@ -930,9 +952,9 @@ summary + recent messages + current input
 
 未来建议规则：
 
-1. 每个 chat 维护一条 `chat_summaries`
+1. 每个 chat 在 `chats.summary_text` 维护摘要
 2. 每累计到一定数量的新消息，比如 20 条，就触发一次摘要更新
-3. 摘要更新后，记录 `covered_until_sequence`
+3. 摘要更新后，仍从 `messages.sequence_number` 控制最近消息窗口
 4. 下一次生成时：
    - 先取摘要
    - 再取摘要之后的最近 8~12 条消息
@@ -1059,10 +1081,10 @@ summary + recent messages + current input
 推荐实现：
 
 1. 先走 source upload；
-2. backend 创建 `sourceFiles_list` 和 `sourceFiles`；
+2. backend 创建 `source_file_lists` 和 `source_files`；
 3. 创建 style profile；
 4. 同时创建第一版 LoRA `V1`；
-5. 生成 training job；
+5. 生成 `training_jobs` row；
 6. training 结束后可以删除上传文件内容，但保留 LoRA info 所需的轻量文件列表。
 
 ## 10.15 获取版本列表
@@ -1112,7 +1134,7 @@ backend 行为：
 
 1. 校验版本属于当前用户；
 2. 校验 `lora_status` 可用；
-3. 将前端选择的 chat/workspace 指向该 `uid_lora`；
+3. 将前端选择的 chat/workspace 指向该 `lora_id`；
 4. backend generation 时再次校验 LoRA base model 和 chat model 匹配。
 
 ## 10.18 取消训练任务
@@ -1121,7 +1143,7 @@ backend 行为：
 
 backend 行为：
 
-1. 标记 `training.status = error` 或 `canceled`
+1. 标记 `training_jobs.status = error` 或 `canceled`
 2. 同步 `loras.lora_status = error`
 3. 若外部训练平台已发起，调用 provider cancel
 
@@ -1226,12 +1248,12 @@ backend 行为：
 建议流程：
 
 1. API 创建 LoRA version；
-2. 创建 `sourceFiles_list` 和 `sourceFiles`；
-3. 创建 `training` 记录，状态 `training`；
+2. 创建 `source_file_lists` 和 `source_files`；
+3. 创建 `training_jobs` 记录，状态 `training`；
 4. 推送到 Redis queue；
 5. worker 异步执行训练；
 6. 训练完成后更新：
-   - `training.status`
+   - `training_jobs.status`
    - `loras.lora_status`
    - `loras.save_path`
 7. 训练流程结束后可以删除上传文件内容。
@@ -1424,7 +1446,7 @@ allow_headers=["*"]
 2. 内部 service 直接按 `/api/v1` 结构组织；
 3. session 用 cookie；
 4. generation 一定落 `messages`，不要为 MVP 建 `outputs`；
-5. memory 先采用 recent messages，`chat_summaries` 延后；
+5. memory 先采用 recent messages，需要摘要时使用 `chats.summary_text`；
 6. style/LoRA 训练一定走异步 job；
 7. source 文件一定独立上传，训练结束后可删除文件内容，仅保留 LoRA info 需要的轻量文件列表。
 

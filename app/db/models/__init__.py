@@ -1,21 +1,14 @@
 """Import ORM models here so Alembic autogenerate can discover metadata."""
 
 from app.db.models.core import (  # noqa: F401
-    BaseModel,
     Chat,
-    ChatAgentPrompt,
-    ChatSummary,
+    Lora,
     Message,
-    Output,
-    PairedDatasetItem,
+    Model,
     Profile,
-    Project,
     SourceFile,
-    StyleProfile,
-    StyleVersion,
-    StyleVersionSource,
-    SubscriptionPlan,
+    SourceFileList,
     TrainingJob,
-    TrainingPromptArtifact,
-    UserSubscription,
+    VoiceLoraSet,
+    Workspace,
 )
