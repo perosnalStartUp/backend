@@ -8,6 +8,8 @@ from app.db.models.core import (  # noqa: F401
     Profile,
     SourceFile,
     SourceFileList,
+    SourceUploadBatch,
+    SourceUploadFile,
     TrainingJob,
     VoiceLoraSet,
     Workspace,

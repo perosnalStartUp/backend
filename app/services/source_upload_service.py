@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import zipfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,8 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.models.core import SourceFile, SourceFileList
 from app.repositories.source_uploads import SourceUploadRepository
+from app.schemas.source_upload import SourcePresignFileRequest, SourceUploadCompleteRequest
+from app.services.aws_clients import ObjectStorageClient
 
 ALLOWED_SOURCE_EXTENSIONS = {".doc", ".docx", ".md"}
 SAFE_FILENAME_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
@@ -31,11 +34,200 @@ class SourceFileListDetails:
     files: list[SourceFile]
 
 
+@dataclass(frozen=True)
+class PresignedSourceFile:
+    source_id: UUID
+    object_key: str
+    upload_url: str
+    headers: dict[str, str]
+
+
+@dataclass(frozen=True)
+class SourcePresignDetails:
+    dataset_id: UUID
+    files: list[PresignedSourceFile]
+
+
+@dataclass(frozen=True)
+class CompletedSourceUploadFile:
+    source_id: UUID
+    filename: str
+    object_key: str
+    uploaded_at: datetime
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class SourceUploadCompletionDetails:
+    dataset_id: UUID
+    source_file_list_id: UUID
+    dataset_s3_uri: str
+    files: list[CompletedSourceUploadFile]
+
+
 class SourceUploadService:
-    def __init__(self, db: AsyncSession, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        settings: Settings,
+        storage: ObjectStorageClient | None = None,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self.storage = storage
         self.sources = SourceUploadRepository(db)
+
+    async def presign_source_files(
+        self,
+        *,
+        user_id: UUID,
+        payload: SourcePresignFileRequest | list[SourcePresignFileRequest],
+    ) -> SourcePresignDetails:
+        files = [payload] if isinstance(payload, SourcePresignFileRequest) else payload
+        if not files:
+            raise AppError(
+                "SOURCE_FILES_REQUIRED",
+                "At least one source file is required.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        storage = self._require_storage()
+        bucket = self._require_bucket()
+        dataset_id = uuid4()
+        dataset_s3_uri = self._dataset_s3_uri(bucket=bucket, user_id=user_id, dataset_id=dataset_id)
+        await self.sources.create_upload_batch(
+            batch_id=dataset_id,
+            user_id=user_id,
+            dataset_s3_uri=dataset_s3_uri,
+        )
+        presigned_files: list[PresignedSourceFile] = []
+        for file in files:
+            filename = self._validate_filename(file.filename)
+            source_id = uuid4()
+            object_key = (
+                f"datasets/{user_id}/{dataset_id}/source/{source_id}/{filename}"
+            )
+            await self.sources.create_upload_file(
+                source_id=source_id,
+                batch_id=dataset_id,
+                filename=filename,
+                object_key=object_key,
+                size_bytes=file.sizeBytes,
+                content_type=self._normalize_optional_text(file.contentType),
+                sha256=self._normalize_optional_text(file.sha256),
+            )
+            upload_url = storage.generate_presigned_upload_url(
+                object_key=object_key,
+                content_type=self._normalize_optional_text(file.contentType),
+                expires_in_seconds=3600,
+            )
+            headers: dict[str, str] = {}
+            if file.contentType:
+                headers["Content-Type"] = file.contentType
+            presigned_files.append(
+                PresignedSourceFile(
+                    source_id=source_id,
+                    object_key=object_key,
+                    upload_url=upload_url,
+                    headers=headers,
+                ),
+            )
+        await self.db.commit()
+        return SourcePresignDetails(dataset_id=dataset_id, files=presigned_files)
+
+    async def complete_source_upload(
+        self,
+        *,
+        user_id: UUID,
+        payload: SourceUploadCompleteRequest,
+    ) -> SourceUploadCompletionDetails:
+        await self._ensure_owned_lora(user_id=user_id, lora_id=payload.loraId)
+        storage = self._require_storage()
+        unique_source_ids = list(dict.fromkeys(payload.sourceIds))
+        rows = await self.sources.list_upload_files_for_user(
+            user_id=user_id,
+            source_ids=unique_source_ids,
+        )
+        if len(rows) != len(unique_source_ids):
+            raise AppError(
+                "SOURCE_UPLOAD_NOT_FOUND",
+                "One or more source uploads were not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        batch_ids = {batch.id for batch, _upload_file in rows}
+        if len(batch_ids) != 1:
+            raise AppError(
+                "SOURCE_UPLOAD_BATCH_MISMATCH",
+                "Source uploads must belong to the same dataset.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        batch = rows[0][0]
+        if batch.status not in {"presigned", "completed"}:
+            raise AppError(
+                "SOURCE_UPLOAD_NOT_COMPLETABLE",
+                "Source upload batch cannot be completed.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+
+        file_list = await self.sources.get_or_create_file_list(lora_id=payload.loraId)
+        uploaded_at = datetime.now(UTC)
+        completed_files: list[CompletedSourceUploadFile] = []
+        for _batch, upload_file in rows:
+            object_info = storage.get_object_info(object_key=upload_file.object_key)
+            size_mismatch = (
+                upload_file.file_size is not None
+                and object_info.size_bytes != upload_file.file_size
+            )
+            if size_mismatch:
+                raise AppError(
+                    "SOURCE_UPLOAD_SIZE_MISMATCH",
+                    "Uploaded source file size does not match the presigned metadata.",
+                    status_code=status.HTTP_409_CONFLICT,
+                    details={"sourceId": str(upload_file.id)},
+                )
+            if not await self.sources.source_file_exists(
+                file_list_id=file_list.id,
+                server_path=upload_file.object_key,
+            ):
+                await self.sources.create_source_file(
+                    file_list_id=file_list.id,
+                    filename=upload_file.file_name,
+                    local_path=None,
+                    server_path=upload_file.object_key,
+                    size_bytes=object_info.size_bytes,
+                )
+            await self.sources.mark_upload_file_uploaded(
+                source_id=upload_file.id,
+                size_bytes=object_info.size_bytes,
+                uploaded_at=uploaded_at,
+            )
+            completed_files.append(
+                CompletedSourceUploadFile(
+                    source_id=upload_file.id,
+                    filename=upload_file.file_name,
+                    object_key=upload_file.object_key,
+                    uploaded_at=uploaded_at,
+                    size_bytes=object_info.size_bytes,
+                ),
+            )
+        await self.sources.update_file_count(file_list_id=file_list.id)
+        await self.sources.mark_upload_batch_completed(
+            batch_id=batch.id,
+            completed_at=uploaded_at,
+        )
+        await self.db.commit()
+        dataset_s3_uri = batch.dataset_s3_uri
+        if dataset_s3_uri is None:
+            dataset_s3_uri = self._dataset_s3_uri(
+                bucket=self._require_bucket(),
+                user_id=user_id,
+                dataset_id=batch.id,
+            )
+        return SourceUploadCompletionDetails(
+            dataset_id=batch.id,
+            source_file_list_id=file_list.id,
+            dataset_s3_uri=dataset_s3_uri,
+            files=completed_files,
+        )
 
     async def upload_source_file(
         self,
@@ -280,3 +472,26 @@ class SourceUploadService:
             return None
         normalized = value.strip()
         return normalized or None
+
+    def _require_storage(self) -> ObjectStorageClient:
+        if self.storage is None:
+            raise AppError(
+                "AWS_STORAGE_NOT_CONFIGURED",
+                "AWS object storage client is not configured.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return self.storage
+
+    def _require_bucket(self) -> str:
+        bucket = self.settings.effective_s3_bucket
+        if bucket is None:
+            raise AppError(
+                "AWS_S3_BUCKET_NOT_CONFIGURED",
+                "AWS S3 bucket is not configured.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return bucket
+
+    @staticmethod
+    def _dataset_s3_uri(*, bucket: str, user_id: UUID, dataset_id: UUID) -> str:
+        return f"s3://{bucket}/datasets/{user_id}/{dataset_id}/processed.jsonl"

@@ -49,9 +49,9 @@ class StyleRepository:
         status_priority = func.coalesce(
             func.max(
                 case(
-                    (Lora.lora_status == "training", 4),
+                    (Lora.lora_status.in_(("queued", "running")), 4),
                     (Lora.lora_status == "created", 3),
-                    (Lora.lora_status == "error", 2),
+                    (Lora.lora_status == "failed", 2),
                     (Lora.lora_status == "canceled", 1),
                     else_=0,
                 ),
@@ -266,7 +266,7 @@ class StyleRepository:
         await self.session.execute(
             update(TrainingJob)
             .where(TrainingJob.id == job_id)
-            .values(status="canceled", ended_at=func.now()),
+            .values(status="canceled", ended_at=func.now(), cancel_requested_at=func.now()),
         )
         await self.session.execute(
             update(Lora).where(Lora.id == lora_id).values(lora_status="canceled"),

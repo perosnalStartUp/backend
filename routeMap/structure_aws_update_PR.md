@@ -322,6 +322,15 @@ source_upload_files
 
 Do not add tables without a migration.
 
+Implementation update 2026-07-14:
+
+- staging tables are selected for the AWS presigned upload path;
+- `source_upload_batches.id` is the public `datasetId`;
+- `source_upload_files.id` is the public `sourceId`;
+- `source_files.file_path_server` stores the S3 object key after `/source-files/complete`;
+- DB metadata is preserved after training, but temporary S3 source objects are deleted when a
+  worker reports `succeeded`, `failed`, or `canceled` through the internal callback.
+
 ## 8. Backend Implementation Plan
 
 1. Add settings:
@@ -344,6 +353,18 @@ Do not add tables without a migration.
 6. Add Alembic migration for status enums and job tracking fields.
 7. Update chat generation checks to require `loras.lora_status='succeeded'`.
 8. Add tests for status transitions and idempotent callbacks.
+
+Implementation update 2026-07-14:
+
+- `.env` / `.env.example` include `AWS_DEV_*` and `AWS_DEMO_*` placeholders.
+- Runtime AWS settings should be read through effective settings:
+  `effective_aws_region`, `effective_s3_bucket`, `effective_training_queue_url`,
+  `effective_aws_access_key_id`, `effective_aws_secret_access_key`, and
+  `effective_aws_session_token`.
+- `APP_ENV=dev|development|local|test` prefers `AWS_DEV_*`;
+  `APP_ENV=demo` prefers `AWS_DEMO_*`;
+  other environments prefer production semantic keys such as `AWS_REGION`,
+  `AWS_S3_BUCKET`, and `TRAINING_QUEUE_URL`.
 
 ## 9. Non-Goals
 
@@ -370,12 +391,10 @@ Do not add tables without a migration.
 
 ## 11. Open Questions
 
-1. Whether to add explicit source upload staging tables now, or bind presigned uploads only after a
-   LoRA version exists.
+1. Resolved 2026-07-14: use explicit source upload staging tables for presigned uploads.
 2. Whether `source_files.file_path_server` should be renamed or supplemented with `object_key`.
 3. Whether dataset conversion to `processed.jsonl` happens in backend, a separate offline worker,
    or the training worker before training starts.
 4. Whether callback auth uses a shared token header, SigV4, or another internal mechanism.
 5. Whether cancel should expose a worker-visible `GET /api/v1/internal/training-jobs/{jobId}` check
    endpoint, or piggyback cancellation state on status callback responses.
-

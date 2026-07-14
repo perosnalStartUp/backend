@@ -161,7 +161,7 @@ class StyleService:
             style_id=style_id,
             version_id=version_id,
         )
-        if lora.lora_status != "succeed":
+        if lora.lora_status != "succeeded":
             raise AppError(
                 "STYLE_VERSION_NOT_READY",
                 "Only succeeded style versions can be activated.",
@@ -204,10 +204,10 @@ class StyleService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         job, lora, _style = result
-        if job.status != "training":
+        if job.status not in {"queued", "running"}:
             raise AppError(
                 "TRAINING_JOB_ALREADY_FINISHED",
-                "Only active training jobs can be canceled.",
+                "Only queued or running training jobs can be canceled.",
                 status_code=status.HTTP_409_CONFLICT,
             )
         await self.styles.cancel_training_job(job_id=job.id, lora_id=lora.id)

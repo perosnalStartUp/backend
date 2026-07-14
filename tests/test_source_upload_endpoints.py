@@ -4,6 +4,7 @@ import asyncio
 import os
 import zipfile
 from collections.abc import Coroutine, Iterator
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, TypeVar
@@ -13,10 +14,20 @@ import asyncpg  # type: ignore[import-untyped]
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_source_upload_service
 from app.core.config import Settings, get_settings
 from app.db.models.core import Profile
 from app.main import app
+from app.schemas.source_upload import (
+    SourcePresignFileRequest,
+    SourceUploadCompleteRequest,
+)
+from app.services.source_upload_service import (
+    CompletedSourceUploadFile,
+    PresignedSourceFile,
+    SourcePresignDetails,
+    SourceUploadCompletionDetails,
+)
 
 T = TypeVar("T")
 
@@ -158,6 +169,56 @@ def clear_overrides() -> None:
     app.dependency_overrides.clear()
 
 
+class FakeSourceUploadService:
+    def __init__(self) -> None:
+        self.presign_payload: dict[str, object] | None = None
+        self.complete_payload: dict[str, object] | None = None
+
+    async def presign_source_files(
+        self,
+        *,
+        user_id: UUID,
+        payload: list[SourcePresignFileRequest],
+    ) -> SourcePresignDetails:
+        self.presign_payload = {"user_id": user_id, "payload": payload}
+        dataset_id = uuid4()
+        return SourcePresignDetails(
+            dataset_id=dataset_id,
+            files=[
+                PresignedSourceFile(
+                    source_id=uuid4(),
+                    object_key=f"datasets/{user_id}/{dataset_id}/source/src/founder-posts.md",
+                    upload_url="https://example.com/presigned",
+                    headers={"Content-Type": "text/markdown"},
+                ),
+            ],
+        )
+
+    async def complete_source_upload(
+        self,
+        *,
+        user_id: UUID,
+        payload: SourceUploadCompleteRequest,
+    ) -> SourceUploadCompletionDetails:
+        self.complete_payload = {"user_id": user_id, "payload": payload}
+        uploaded_at = datetime.fromisoformat("2026-07-14T20:00:00+00:00")
+        dataset_id = uuid4()
+        return SourceUploadCompletionDetails(
+            dataset_id=dataset_id,
+            source_file_list_id=uuid4(),
+            dataset_s3_uri=f"s3://bucket/datasets/{user_id}/{dataset_id}/processed.jsonl",
+            files=[
+                CompletedSourceUploadFile(
+                    source_id=payload.sourceIds[0],
+                    filename="founder-posts.md",
+                    object_key=f"datasets/{user_id}/{dataset_id}/source/src/founder-posts.md",
+                    uploaded_at=uploaded_at,
+                    size_bytes=12345,
+                ),
+            ],
+        )
+
+
 def make_docx_bytes() -> bytes:
     document_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -177,6 +238,66 @@ def make_docx_bytes() -> bytes:
         archive.writestr("[Content_Types].xml", "")
         archive.writestr("word/document.xml", document_xml)
     return buffer.getvalue()
+
+
+def test_source_presign_endpoint_returns_dataset_and_upload_urls() -> None:
+    user_id = uuid4()
+    fake_service = FakeSourceUploadService()
+    override_current_user(user_id)
+    app.dependency_overrides[get_source_upload_service] = lambda: fake_service
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/source-files/presign",
+                json={
+                    "files": [
+                        {
+                            "filename": "founder-posts.md",
+                            "sizeBytes": 12345,
+                            "contentType": "text/markdown",
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+            payload = response.json()["data"]
+            assert payload["datasetId"]
+            assert payload["files"][0]["objectKey"].endswith("/founder-posts.md")
+            assert payload["files"][0]["uploadUrl"] == "https://example.com/presigned"
+            assert payload["files"][0]["headers"] == {"Content-Type": "text/markdown"}
+            assert fake_service.presign_payload is not None
+            assert fake_service.presign_payload["user_id"] == user_id
+    finally:
+        clear_overrides()
+
+
+def test_source_complete_endpoint_returns_dataset_binding() -> None:
+    user_id = uuid4()
+    source_id = uuid4()
+    lora_id = uuid4()
+    fake_service = FakeSourceUploadService()
+    override_current_user(user_id)
+    app.dependency_overrides[get_source_upload_service] = lambda: fake_service
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/source-files/complete",
+                json={"sourceIds": [str(source_id)], "loraId": str(lora_id)},
+            )
+            assert response.status_code == 200
+            payload = response.json()["data"]
+            assert payload["datasetS3Uri"].startswith(f"s3://bucket/datasets/{user_id}/")
+            assert payload["files"][0] == {
+                "id": str(source_id),
+                "filename": "founder-posts.md",
+                "objectKey": payload["files"][0]["objectKey"],
+                "uploadedAt": "2026-07-14T20:00:00Z",
+                "sizeBytes": 12345,
+            }
+            assert fake_service.complete_payload is not None
+            assert fake_service.complete_payload["user_id"] == user_id
+    finally:
+        clear_overrides()
 
 
 def test_source_upload_persists_file_and_metadata(

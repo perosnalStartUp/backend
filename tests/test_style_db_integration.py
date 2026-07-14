@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Coroutine, Iterator
+from collections.abc import AsyncIterator, Coroutine, Iterator
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
@@ -11,9 +11,13 @@ import asyncpg  # type: ignore[import-untyped]
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_training_service
+from app.core.config import Settings
 from app.db.models.core import Profile
+from app.db.session import get_sessionmaker
 from app.main import app
+from app.services.aws_clients import S3ObjectInfo
+from app.services.training_service import TrainingService
 
 T = TypeVar("T")
 
@@ -123,6 +127,28 @@ def override_current_user(user_id: UUID) -> None:
 
 def clear_overrides() -> None:
     app.dependency_overrides.clear()
+
+
+class FakeStorageClient:
+    def __init__(self) -> None:
+        self.deleted_objects: list[str] = []
+
+    def generate_presigned_upload_url(
+        self,
+        *,
+        object_key: str,
+        content_type: str | None,
+        expires_in_seconds: int,
+    ) -> str:
+        _ = content_type, expires_in_seconds
+        return f"https://example.com/{object_key}"
+
+    def get_object_info(self, *, object_key: str) -> S3ObjectInfo:
+        _ = object_key
+        return S3ObjectInfo(size_bytes=123)
+
+    def delete_object(self, *, object_key: str) -> None:
+        self.deleted_objects.append(object_key)
 
 
 def create_style(client: TestClient, *, model_id: UUID, name: str = "Founder LinkedIn") -> dict:
@@ -237,7 +263,7 @@ def test_create_style_and_version_persist_to_local_database(
         clear_overrides()
 
 
-def test_activate_requires_succeed_and_writes_active_lora_id(
+def test_activate_requires_succeeded_and_writes_active_lora_id(
     style_user: dict[str, UUID],
 ) -> None:
     override_current_user(style_user["user_id"])
@@ -252,7 +278,7 @@ def test_activate_requires_succeed_and_writes_active_lora_id(
             assert not_ready.json()["error"]["code"] == "STYLE_VERSION_NOT_READY"
 
             async_run(
-                execute("update loras set lora_status = 'succeed' where id = $1", version_id),
+                execute("update loras set lora_status = 'succeeded' where id = $1", version_id),
             )
             activated = client.post(f"/api/v1/styles/{style_id}/versions/{version_id}/activate")
             assert activated.status_code == 200
@@ -282,7 +308,7 @@ def test_cancel_training_job_updates_job_and_lora_status(
                 execute(
                     """
                     update loras
-                    set lora_status = 'training'
+                    set lora_status = 'running'
                     where id = $1
                     """,
                     version_id,
@@ -292,7 +318,7 @@ def test_cancel_training_job_updates_job_and_lora_status(
                 execute(
                     """
                     insert into training_jobs (id, lora_id, model_id, gpu_job_id, status)
-                    values ($1, $2, $3, $4, 'training')
+                    values ($1, $2, $3, $4, 'running')
                     """,
                     job_id,
                     version_id,
@@ -323,6 +349,141 @@ def test_cancel_training_job_updates_job_and_lora_status(
             assert stored["job_status"] == "canceled"
             assert stored["lora_status"] == "canceled"
             assert stored["ended_at"] is not None
+    finally:
+        clear_overrides()
+
+
+def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
+    style_user: dict[str, UUID],
+) -> None:
+    override_current_user(style_user["user_id"])
+    fake_storage = FakeStorageClient()
+
+    async def training_service_override() -> AsyncIterator[TrainingService]:
+        sessionmaker = get_sessionmaker()
+        async with sessionmaker() as session:
+            yield TrainingService(
+                session,
+                Settings(
+                    aws_s3_bucket="bucket",
+                    training_callback_token="callback-secret",
+                ),
+                storage=fake_storage,
+            )
+
+    app.dependency_overrides[get_training_service] = training_service_override
+    try:
+        with TestClient(app) as client:
+            created = create_style(client, model_id=style_user["model_id"], name="Callback")
+            version_id = UUID(created["version"]["id"])
+            source_id = uuid4()
+            job_id = uuid4()
+            file_list_id = async_run(
+                fetchval("select id from source_file_lists where lora_id = $1", version_id),
+            )
+            assert isinstance(file_list_id, UUID)
+            object_key = (
+                f"datasets/{style_user['user_id']}/{uuid4()}/source/{source_id}/founder.md"
+            )
+            adapter_uri = f"s3://bucket/adapters/{style_user['user_id']}/{job_id}/"
+            async_run(
+                execute(
+                    """
+                    insert into source_files (
+                        id,
+                        file_list_id,
+                        file_name,
+                        file_path_server,
+                        file_size,
+                        file_status
+                    )
+                    values ($1, $2, 'founder.md', $3, 123, 'uploaded')
+                    """,
+                    source_id,
+                    file_list_id,
+                    object_key,
+                ),
+            )
+            async_run(
+                execute(
+                    """
+                    update loras
+                    set lora_status = 'running'
+                    where id = $1
+                    """,
+                    version_id,
+                ),
+            )
+            async_run(
+                execute(
+                    """
+                    insert into training_jobs (
+                        id,
+                        lora_id,
+                        model_id,
+                        status,
+                        dataset_s3_uri,
+                        adapter_s3_uri,
+                        checkpoint_prefix,
+                        training_log_path
+                    )
+                    values ($1, $2, $3, 'running', $4, $5, $6, $7)
+                    """,
+                    job_id,
+                    version_id,
+                    style_user["model_id"],
+                    f"s3://bucket/datasets/{style_user['user_id']}/dataset/processed.jsonl",
+                    adapter_uri,
+                    f"s3://bucket/checkpoints/{job_id}/",
+                    f"s3://bucket/training-logs/{job_id}/",
+                ),
+            )
+
+            response = client.post(
+                f"/api/v1/internal/training-jobs/{job_id}/status",
+                headers={"X-Training-Callback-Token": "callback-secret"},
+                json={
+                    "status": "succeeded",
+                    "adapterS3Uri": adapter_uri,
+                    "trainingLogPath": f"s3://bucket/training-logs/{job_id}/stdout.log",
+                    "metricsS3Uri": f"s3://bucket/training-logs/{job_id}/metrics.json",
+                },
+            )
+            assert response.status_code == 200
+            assert response.json()["data"] == {
+                "jobId": str(job_id),
+                "status": "succeeded",
+                "accepted": True,
+            }
+
+            stored = async_run(
+                fetchrow(
+                    """
+                    select
+                        tj.status as job_status,
+                        tj.adapter_s3_uri,
+                        l.lora_status,
+                        l.save_path,
+                        sf.file_status,
+                        sf.deleted_at
+                    from training_jobs tj
+                    join loras l on l.id = tj.lora_id
+                    join source_file_lists sfl on sfl.lora_id = l.id
+                    join source_files sf on sf.file_list_id = sfl.id
+                    where tj.id = $1 and sf.id = $2
+                    """,
+                    job_id,
+                    source_id,
+                ),
+            )
+            assert stored is not None
+            assert stored["job_status"] == "succeeded"
+            assert stored["adapter_s3_uri"] == adapter_uri
+            assert stored["lora_status"] == "succeeded"
+            assert stored["save_path"] == adapter_uri
+            assert stored["file_status"] == "deleted"
+            assert stored["deleted_at"] is not None
+            assert fake_storage.deleted_objects == [object_key]
     finally:
         clear_overrides()
 

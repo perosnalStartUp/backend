@@ -90,7 +90,7 @@ class WorkspaceService:
                 "LoRA was not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        if lora.lora_status != "succeed":
+        if lora.lora_status != "succeeded":
             raise AppError(
                 "LORA_NOT_READY",
                 "LoRA is not ready for chat generation.",

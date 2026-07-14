@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS loras (
   CONSTRAINT loras_name_not_blank CHECK (length(trim(lora_name)) > 0),
   CONSTRAINT loras_display_version_not_blank CHECK (length(trim(display_version)) > 0),
   CONSTRAINT loras_status_valid
-    CHECK (lora_status IN ('created', 'training', 'succeed', 'error', 'canceled', 'deleted')),
+    CHECK (
+      lora_status IN ('created', 'queued', 'running', 'succeeded', 'failed', 'canceled', 'deleted')
+    ),
   CONSTRAINT loras_set_version_unique UNIQUE (set_id, version)
 );
 
@@ -89,6 +91,42 @@ CREATE TABLE IF NOT EXISTS source_files (
 
 CREATE INDEX IF NOT EXISTS idx_source_files_file_list_id ON source_files(file_list_id);
 
+CREATE TABLE IF NOT EXISTS source_upload_batches (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+  status text NOT NULL DEFAULT 'presigned',
+  dataset_s3_uri text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz,
+
+  CONSTRAINT source_upload_batches_status_valid
+    CHECK (status IN ('presigned', 'completed', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_upload_batches_user_id
+  ON source_upload_batches(user_id);
+
+CREATE TABLE IF NOT EXISTS source_upload_files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  batch_id uuid NOT NULL REFERENCES source_upload_batches(id) ON DELETE CASCADE,
+  file_name text NOT NULL,
+  file_size bigint,
+  content_type text,
+  sha256 text,
+  object_key text NOT NULL UNIQUE,
+  file_status text NOT NULL DEFAULT 'presigned',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  uploaded_at timestamptz,
+
+  CONSTRAINT source_upload_files_name_not_blank CHECK (length(trim(file_name)) > 0),
+  CONSTRAINT source_upload_files_size_nonnegative CHECK (file_size IS NULL OR file_size >= 0),
+  CONSTRAINT source_upload_files_status_valid
+    CHECK (file_status IN ('presigned', 'uploaded', 'deleted', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_upload_files_batch_id
+  ON source_upload_files(batch_id);
+
 CREATE TABLE IF NOT EXISTS training_jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   lora_id uuid NOT NULL UNIQUE REFERENCES loras(id) ON DELETE CASCADE,
@@ -96,14 +134,26 @@ CREATE TABLE IF NOT EXISTS training_jobs (
   gpu_job_id text,
   training_log_path text,
   training_cost numeric(12, 4),
-  status text NOT NULL DEFAULT 'training',
+  status text NOT NULL DEFAULT 'queued',
   error_message text,
   created_at timestamptz NOT NULL DEFAULT now(),
+  queued_at timestamptz,
+  started_at timestamptz,
+  last_heartbeat_at timestamptz,
   ended_at timestamptz,
+  instance_id text,
+  dataset_s3_uri text,
+  adapter_s3_uri text,
+  checkpoint_prefix text,
+  metrics_path text,
+  cancel_requested_at timestamptz,
 
-  CONSTRAINT training_jobs_status_valid CHECK (status IN ('training', 'succeed', 'error', 'canceled')),
+  CONSTRAINT training_jobs_status_valid
+    CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'canceled')),
   CONSTRAINT training_jobs_cost_nonnegative CHECK (training_cost IS NULL OR training_cost >= 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_training_jobs_model_id ON training_jobs(model_id);
 CREATE INDEX IF NOT EXISTS idx_training_jobs_status ON training_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_training_jobs_last_heartbeat_at
+  ON training_jobs(last_heartbeat_at);

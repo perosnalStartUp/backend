@@ -6,12 +6,18 @@ from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_current_user, get_style_service
+from app.api.deps import get_current_user, get_style_service, get_training_service
 from app.db.models.core import Lora, Model, Profile, SourceFile, TrainingJob, VoiceLoraSet
 from app.main import app
 from app.repositories.styles import StyleSummaryRow
-from app.schemas.style import CreateStyleRequest, CreateStyleVersionRequest
+from app.schemas.style import (
+    CreateStyleRequest,
+    CreateStyleVersionRequest,
+    SubmitTrainingJobRequest,
+    TrainingStatusCallbackRequest,
+)
 from app.services.style_service import CreatedStyle, StyleVersionDetails
+from app.services.training_service import AcceptedTrainingStatus, SubmittedTrainingJob
 
 USER_ID = uuid4()
 MODEL_ID = uuid4()
@@ -99,6 +105,46 @@ class FakeStyleService:
         return make_training_job(status="canceled")
 
 
+@dataclass
+class FakeTrainingService:
+    submit_payload: dict[str, object] | None = None
+    callback_payload: dict[str, object] | None = None
+
+    async def submit_training_job(
+        self,
+        *,
+        user_id: UUID,
+        style_id: UUID,
+        version_id: UUID,
+        payload: SubmitTrainingJobRequest,
+    ) -> SubmittedTrainingJob:
+        self.submit_payload = {
+            "user_id": user_id,
+            "style_id": style_id,
+            "version_id": version_id,
+            "payload": payload,
+        }
+        return SubmittedTrainingJob(
+            job=make_training_job(status="queued"),
+            dataset_s3_uri=f"s3://bucket/datasets/{USER_ID}/dataset/processed.jsonl",
+            adapter_output_prefix=f"s3://bucket/adapters/{USER_ID}/{JOB_ID}/",
+        )
+
+    async def accept_status_callback(
+        self,
+        *,
+        job_id: UUID,
+        callback_token: str | None,
+        payload: TrainingStatusCallbackRequest,
+    ) -> AcceptedTrainingStatus:
+        self.callback_payload = {
+            "job_id": job_id,
+            "callback_token": callback_token,
+            "payload": payload,
+        }
+        return AcceptedTrainingStatus(job_id=job_id, status=payload.status, accepted=True)
+
+
 def make_model() -> Model:
     return Model(
         id=MODEL_ID,
@@ -152,7 +198,7 @@ def make_source() -> SourceFile:
     )
 
 
-def make_training_job(*, status: str = "training") -> TrainingJob:
+def make_training_job(*, status: str = "running") -> TrainingJob:
     return TrainingJob(
         id=JOB_ID,
         lora_id=VERSION_ID,
@@ -319,3 +365,57 @@ def test_delete_style_and_cancel_training_job_routes() -> None:
     }
     assert fake_service.delete_style_payload == {"user_id": USER_ID, "style_id": STYLE_ID}
     assert fake_service.cancel_payload == {"user_id": USER_ID, "job_id": JOB_ID}
+
+
+def test_submit_training_job_route_delegates_to_training_service() -> None:
+    fake_style_service = FakeStyleService()
+    fake_training_service = FakeTrainingService()
+    override_dependencies(fake_style_service)
+    app.dependency_overrides[get_training_service] = lambda: fake_training_service
+    client = TestClient(app)
+
+    response = client.post(
+        f"/api/v1/styles/{STYLE_ID}/versions/{VERSION_ID}/training-jobs",
+        json={"sourceUploadBatchId": str(FILE_LIST_ID)},
+    )
+
+    clear_overrides()
+    assert response.status_code == 200
+    assert response.json()["data"] == {
+        "jobId": str(JOB_ID),
+        "status": "queued",
+        "datasetS3Uri": f"s3://bucket/datasets/{USER_ID}/dataset/processed.jsonl",
+        "adapterOutputPrefix": f"s3://bucket/adapters/{USER_ID}/{JOB_ID}/",
+    }
+    assert fake_training_service.submit_payload is not None
+    assert fake_training_service.submit_payload["user_id"] == USER_ID
+    assert fake_training_service.submit_payload["style_id"] == STYLE_ID
+    assert fake_training_service.submit_payload["version_id"] == VERSION_ID
+
+
+def test_training_status_callback_route_uses_internal_token_header() -> None:
+    fake_training_service = FakeTrainingService()
+    app.dependency_overrides[get_training_service] = lambda: fake_training_service
+    client = TestClient(app)
+
+    response = client.post(
+        f"/api/v1/internal/training-jobs/{JOB_ID}/status",
+        headers={"X-Training-Callback-Token": "callback-secret"},
+        json={
+            "status": "running",
+            "instanceId": "i-123",
+            "progressPct": 42.5,
+            "trainingLogPath": f"s3://bucket/training-logs/{JOB_ID}/stdout.log",
+        },
+    )
+
+    clear_overrides()
+    assert response.status_code == 200
+    assert response.json()["data"] == {
+        "jobId": str(JOB_ID),
+        "status": "running",
+        "accepted": True,
+    }
+    assert fake_training_service.callback_payload is not None
+    assert fake_training_service.callback_payload["job_id"] == JOB_ID
+    assert fake_training_service.callback_payload["callback_token"] == "callback-secret"

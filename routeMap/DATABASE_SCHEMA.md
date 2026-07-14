@@ -17,7 +17,7 @@ SQL files, fix the code/docs to match the SQL 10-table MVP schema.
 
 ## 1. Final MVP Tables
 
-The final MVP schema has exactly 10 product tables:
+The final MVP schema has 10 core product tables:
 
 ```text
 user_profiles
@@ -30,6 +30,13 @@ source_files
 training_jobs
 chats
 messages
+```
+
+The AWS presigned upload flow adds 2 staging tables before uploads are bound to a LoRA version:
+
+```text
+source_upload_batches
+source_upload_files
 ```
 
 Naming is normalized from whiteboard terms to PostgreSQL snake_case plurals:
@@ -295,6 +302,52 @@ Notes:
 - `dataset_s3_uri` should point at `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`.
 - `gpu_job_id` is optional in the SQS + ASG design. The backend canonical job id is
   `training_jobs.id`; the SQS message and S3 adapter prefix are keyed from this id.
+
+### 2.7a `source_upload_batches`
+
+Presigned S3 upload staging batch. Its `id` is also the public `datasetId`.
+
+SQL fields:
+
+```text
+id uuid PK default gen_random_uuid()
+user_id uuid not null FK user_profiles.id on delete cascade
+status text not null default 'presigned'
+dataset_s3_uri text nullable
+created_at timestamptz not null default now()
+completed_at timestamptz nullable
+```
+
+Constraints and indexes:
+
+- `status` must be `presigned`, `completed`, or `error`.
+- Index exists on `user_id`.
+
+### 2.7b `source_upload_files`
+
+Per-object staging metadata issued by `POST /api/v1/source-files/presign`.
+
+SQL fields:
+
+```text
+id uuid PK default gen_random_uuid()
+batch_id uuid not null FK source_upload_batches.id on delete cascade
+file_name text not null
+file_size bigint nullable
+content_type text nullable
+sha256 text nullable
+object_key text not null unique
+file_status text not null default 'presigned'
+created_at timestamptz not null default now()
+uploaded_at timestamptz nullable
+```
+
+Constraints and indexes:
+
+- `file_name` must not be blank.
+- `file_size` must be nonnegative when present.
+- `file_status` must be `presigned`, `uploaded`, `deleted`, or `error`.
+- Index exists on `batch_id`.
 
 ### 2.8 `workspaces`
 

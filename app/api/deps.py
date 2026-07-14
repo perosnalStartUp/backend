@@ -12,8 +12,10 @@ from app.db.models.core import Profile
 from app.db.session import get_db_session
 from app.services.account_service import AccountService
 from app.services.auth_service import AuthService
+from app.services.aws_clients import Boto3S3StorageClient, Boto3SqsTrainingQueueClient
 from app.services.source_upload_service import SourceUploadService
 from app.services.style_service import StyleService
+from app.services.training_service import TrainingService
 from app.services.workspace_service import WorkspaceService
 
 
@@ -46,7 +48,19 @@ def get_source_upload_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> SourceUploadService:
-    return SourceUploadService(db, settings)
+    return SourceUploadService(db, settings, Boto3S3StorageClient(settings))
+
+
+def get_training_service(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TrainingService:
+    return TrainingService(
+        db,
+        settings,
+        queue=Boto3SqsTrainingQueueClient(settings),
+        storage=Boto3S3StorageClient(settings),
+    )
 
 
 async def get_current_user(

@@ -213,6 +213,23 @@ presigned uploads directly to that LoRA.
 
 Do not add tables without an Alembic migration and an explicit schema decision.
 
+### Implemented AWS Source Upload Update - 2026-07-14
+
+Implemented in the `structure_aws_update` work:
+
+- `POST /api/v1/source-files/presign`;
+- `POST /api/v1/source-files/complete`;
+- `source_upload_batches` and `source_upload_files` staging tables;
+- S3 object keys persisted into `source_files.file_path_server` for LoRA version history;
+- existing local multipart `POST /api/v1/source/upload` retained as a compatibility path.
+
+Business decision recorded:
+
+- presign can happen before a LoRA version exists, so staging tables are required;
+- `complete` binds uploaded source objects to an existing LoRA version;
+- training terminal callbacks delete temporary S3 source objects and mark source metadata
+  `deleted`, while preserving the DB rows for UI/history.
+
 ### Acceptance Criteria
 
 - Frontend can upload actual training files without proxying file bytes through FastAPI.
@@ -278,6 +295,16 @@ lifecycle boundaries.
 `POST /api/v1/internal/training-jobs/{jobId}/status` is the confirmed training-agent callback path.
 It is internal, idempotent, and JSON-body based. Expected body fields include `status`,
 `instanceId`, `progressPct`, `adapterS3Uri`, `trainingLogPath`, `errorMessage`, and `metricsS3Uri`.
+
+Implemented in the `structure_aws_update` work:
+
+- `POST /api/v1/styles/{style_id}/versions/{version_id}/training-jobs`;
+- `POST /api/v1/internal/training-jobs/{job_id}/status`;
+- status migration from `training/succeed/error` to `running/succeeded/failed`;
+- idempotent reuse of one `training_jobs` row for queued/running/succeeded submissions;
+- SQS message contract with fixed dataset, adapter, log, checkpoint, and callback fields;
+- internal callback token header `X-Training-Callback-Token`;
+- terminal callback cleanup for temporary S3 source objects.
 
 ### Acceptance Criteria
 

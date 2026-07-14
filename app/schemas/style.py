@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -135,6 +136,41 @@ class CancelTrainingJobRead(BaseModel):
 
 class CancelTrainingJobResponse(BaseModel):
     data: CancelTrainingJobRead
+
+
+class SubmitTrainingJobRequest(BaseModel):
+    sourceUploadBatchId: UUID | None = None
+
+
+class SubmitTrainingJobRead(BaseModel):
+    jobId: UUID
+    status: str
+    datasetS3Uri: str
+    adapterOutputPrefix: str
+
+
+class SubmitTrainingJobResponse(BaseModel):
+    data: SubmitTrainingJobRead
+
+
+class TrainingStatusCallbackRequest(BaseModel):
+    status: Literal["running", "succeeded", "failed", "canceled"]
+    instanceId: str | None = None
+    progressPct: float | None = Field(default=None, ge=0, le=100)
+    adapterS3Uri: str | None = None
+    trainingLogPath: str | None = None
+    metricsS3Uri: str | None = None
+    errorMessage: str | None = None
+
+
+class TrainingStatusCallbackRead(BaseModel):
+    jobId: UUID
+    status: str
+    accepted: bool
+
+
+class TrainingStatusCallbackResponse(BaseModel):
+    data: TrainingStatusCallbackRead
 
 
 class DeleteResponse(BaseModel):

@@ -111,7 +111,7 @@ def db_ids() -> Iterator[dict[str, UUID]]:
                 lora_status,
                 save_path
             )
-            values ($1, $2, $3, 1, $4, $4, 'succeed', $5)
+            values ($1, $2, $3, 1, $4, $4, 'succeeded', $5)
             """,
             ids["lora_id"],
             ids["set_id"],

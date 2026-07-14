@@ -3,9 +3,9 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header
 
-from app.api.deps import get_current_user, get_style_service
+from app.api.deps import get_current_user, get_style_service, get_training_service
 from app.db.models.core import Model, Profile, SourceFile, VoiceLoraSet
 from app.repositories.styles import StyleSummaryRow
 from app.schemas.style import (
@@ -27,8 +27,15 @@ from app.schemas.style import (
     StyleVersionListResponse,
     StyleVersionRead,
     StyleVersionResponse,
+    SubmitTrainingJobRead,
+    SubmitTrainingJobRequest,
+    SubmitTrainingJobResponse,
+    TrainingStatusCallbackRead,
+    TrainingStatusCallbackRequest,
+    TrainingStatusCallbackResponse,
 )
 from app.services.style_service import CreatedStyle, StyleService, StyleVersionDetails
+from app.services.training_service import TrainingService
 
 router = APIRouter(tags=["styles"])
 
@@ -212,4 +219,58 @@ async def cancel_training_job(
     job = await style_service.cancel_training_job(user_id=current_user.id, job_id=job_id)
     return CancelTrainingJobResponse(
         data=CancelTrainingJobRead(jobId=job.id, status=job.status),
+    )
+
+
+@router.post(
+    "/styles/{style_id}/versions/{version_id}/training-jobs",
+    response_model=SubmitTrainingJobResponse,
+)
+async def submit_training_job(
+    style_id: UUID,
+    version_id: UUID,
+    payload: SubmitTrainingJobRequest,
+    current_user: Annotated[Profile, Depends(get_current_user)],
+    training_service: Annotated[TrainingService, Depends(get_training_service)],
+) -> SubmitTrainingJobResponse:
+    submitted = await training_service.submit_training_job(
+        user_id=current_user.id,
+        style_id=style_id,
+        version_id=version_id,
+        payload=payload,
+    )
+    return SubmitTrainingJobResponse(
+        data=SubmitTrainingJobRead(
+            jobId=submitted.job.id,
+            status=submitted.job.status,
+            datasetS3Uri=submitted.dataset_s3_uri,
+            adapterOutputPrefix=submitted.adapter_output_prefix,
+        ),
+    )
+
+
+@router.post(
+    "/internal/training-jobs/{job_id}/status",
+    response_model=TrainingStatusCallbackResponse,
+)
+async def training_status_callback(
+    job_id: UUID,
+    payload: TrainingStatusCallbackRequest,
+    training_service: Annotated[TrainingService, Depends(get_training_service)],
+    callback_token: Annotated[
+        str | None,
+        Header(alias="X-Training-Callback-Token"),
+    ] = None,
+) -> TrainingStatusCallbackResponse:
+    accepted = await training_service.accept_status_callback(
+        job_id=job_id,
+        callback_token=callback_token,
+        payload=payload,
+    )
+    return TrainingStatusCallbackResponse(
+        data=TrainingStatusCallbackRead(
+            jobId=accepted.job_id,
+            status=accepted.status,
+            accepted=accepted.accepted,
+        ),
     )

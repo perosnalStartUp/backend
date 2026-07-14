@@ -117,7 +117,8 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             name="loras_display_version_not_blank",
         ),
         CheckConstraint(
-            "lora_status IN ('created', 'training', 'succeed', 'error', 'canceled', 'deleted')",
+            "lora_status IN "
+            "('created', 'queued', 'running', 'succeeded', 'failed', 'canceled', 'deleted')",
             name="loras_status_valid",
         ),
         UniqueConstraint("set_id", "version", name="loras_set_version_unique"),
@@ -200,11 +201,73 @@ class SourceFile(Base, UUIDPrimaryKeyMixin):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class SourceUploadBatch(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "source_upload_batches"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('presigned', 'completed', 'error')",
+            name="source_upload_batches_status_valid",
+        ),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("user_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(Text, default="presigned", nullable=False)
+    dataset_s3_uri: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SourceUploadFile(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "source_upload_files"
+    __table_args__ = (
+        CheckConstraint(
+            "length(trim(file_name)) > 0",
+            name="source_upload_files_name_not_blank",
+        ),
+        CheckConstraint(
+            "file_size IS NULL OR file_size >= 0",
+            name="source_upload_files_size_nonnegative",
+        ),
+        CheckConstraint(
+            "file_status IN ('presigned', 'uploaded', 'deleted', 'error')",
+            name="source_upload_files_status_valid",
+        ),
+    )
+
+    batch_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("source_upload_batches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    file_name: Mapped[str] = mapped_column(Text, nullable=False)
+    file_size: Mapped[int | None] = mapped_column(BigInteger)
+    content_type: Mapped[str | None] = mapped_column(Text)
+    sha256: Mapped[str | None] = mapped_column(Text)
+    object_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    file_status: Mapped[str] = mapped_column(Text, default="presigned", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class TrainingJob(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "training_jobs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('training', 'succeed', 'error', 'canceled')",
+            "status IN ('queued', 'running', 'succeeded', 'failed', 'canceled')",
             name="training_jobs_status_valid",
         ),
         CheckConstraint(
@@ -228,14 +291,26 @@ class TrainingJob(Base, UUIDPrimaryKeyMixin):
     gpu_job_id: Mapped[str | None] = mapped_column(Text)
     training_log_path: Mapped[str | None] = mapped_column(Text)
     training_cost: Mapped[float | None] = mapped_column(Numeric(12, 4))
-    status: Mapped[str] = mapped_column(Text, default="training", nullable=False, index=True)
+    status: Mapped[str] = mapped_column(Text, default="queued", nullable=False, index=True)
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     )
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+    )
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    instance_id: Mapped[str | None] = mapped_column(Text)
+    dataset_s3_uri: Mapped[str | None] = mapped_column(Text)
+    adapter_s3_uri: Mapped[str | None] = mapped_column(Text)
+    checkpoint_prefix: Mapped[str | None] = mapped_column(Text)
+    metrics_path: Mapped[str | None] = mapped_column(Text)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Workspace(Base, UUIDPrimaryKeyMixin, TimestampMixin):

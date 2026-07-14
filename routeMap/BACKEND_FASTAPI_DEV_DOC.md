@@ -1387,6 +1387,16 @@ s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
 }
 ```
 
+2026-07-14 implementation update:
+
+- presigned uploads use staging tables `source_upload_batches` and `source_upload_files`;
+- `source_upload_batches.id` is returned as `datasetId`;
+- `source_upload_files.id` is returned as `sourceId`;
+- `complete` validates uploaded objects with S3 `HEAD`, then writes lightweight metadata into
+  `source_file_lists` / `source_files`;
+- after a terminal training callback, backend deletes temporary S3 source objects and marks
+  `source_files.file_status='deleted'`, but keeps DB metadata rows for history.
+
 ## 11.3 训练任务执行建议
 
 不要在 API 请求里同步训练。
@@ -1406,6 +1416,9 @@ s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
    - `loras.lora_status`
    - `loras.save_path`
 9. 训练流程结束后可以删除临时 source object，保留 durable dataset metadata。
+
+Current implementation deletes temporary S3 source objects when the internal callback reports
+`succeeded`, `failed`, or `canceled`. It does not delete the LoRA/source metadata rows.
 
 Adapter / logs / checkpoints 必须按 AWS 文档固定格式写入：
 

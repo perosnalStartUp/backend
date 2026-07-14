@@ -32,6 +32,21 @@ class Settings(BaseSettings):
     aws_pwd: str | None = None
     aws_s3_bucket: str | None = None
     aws_region: str = "us-east-1"
+    aws_dev_region: str | None = None
+    aws_dev_s3_bucket: str | None = None
+    aws_dev_access_key_id: str | None = None
+    aws_dev_secret_access_key: str | None = None
+    aws_dev_session_token: str | None = None
+    aws_dev_training_queue_url: str | None = None
+    aws_demo_region: str | None = None
+    aws_demo_s3_bucket: str | None = None
+    aws_demo_access_key_id: str | None = None
+    aws_demo_secret_access_key: str | None = None
+    aws_demo_session_token: str | None = None
+    aws_demo_training_queue_url: str | None = None
+    training_queue_url: str | None = None
+    training_callback_token: str | None = None
+    backend_callback_base_url: str | None = None
     source_upload_local_dir: str = ".uploads/source_files"
     source_doc_converter_command: str | None = None
 
@@ -63,6 +78,84 @@ class Settings(BaseSettings):
                 if origin.strip()
             ]
         return [self.frontend_origin]
+
+    @staticmethod
+    def _first_nonblank(*values: str | None) -> str | None:
+        for value in values:
+            if value is None:
+                continue
+            normalized = value.strip()
+            if normalized:
+                return normalized
+        return None
+
+    @property
+    def normalized_app_env(self) -> str:
+        return self.app_env.strip().lower()
+
+    def _scoped_aws_value(
+        self,
+        *,
+        dev: str | None,
+        demo: str | None,
+        default: str | None,
+    ) -> str | None:
+        if self.normalized_app_env in {"dev", "development", "local", "test"}:
+            return self._first_nonblank(dev, demo, default)
+        if self.normalized_app_env == "demo":
+            return self._first_nonblank(demo, dev, default)
+        return self._first_nonblank(default, demo, dev)
+
+    @property
+    def effective_aws_region(self) -> str:
+        return (
+            self._scoped_aws_value(
+                dev=self.aws_dev_region,
+                demo=self.aws_demo_region,
+                default=self.aws_region,
+            )
+            or "us-east-1"
+        )
+
+    @property
+    def effective_s3_bucket(self) -> str | None:
+        return self._scoped_aws_value(
+            dev=self.aws_dev_s3_bucket,
+            demo=self.aws_demo_s3_bucket,
+            default=self.aws_s3_bucket,
+        )
+
+    @property
+    def effective_training_queue_url(self) -> str | None:
+        return self._scoped_aws_value(
+            dev=self.aws_dev_training_queue_url,
+            demo=self.aws_demo_training_queue_url,
+            default=self.training_queue_url,
+        )
+
+    @property
+    def effective_aws_access_key_id(self) -> str | None:
+        return self._scoped_aws_value(
+            dev=self.aws_dev_access_key_id,
+            demo=self.aws_demo_access_key_id,
+            default=None,
+        )
+
+    @property
+    def effective_aws_secret_access_key(self) -> str | None:
+        return self._scoped_aws_value(
+            dev=self.aws_dev_secret_access_key,
+            demo=self.aws_demo_secret_access_key,
+            default=None,
+        )
+
+    @property
+    def effective_aws_session_token(self) -> str | None:
+        return self._scoped_aws_value(
+            dev=self.aws_dev_session_token,
+            demo=self.aws_demo_session_token,
+            default=None,
+        )
 
 
 @lru_cache
