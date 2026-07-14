@@ -192,7 +192,6 @@ APP_HOST=0.0.0.0
 APP_PORT=8000
 
 DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/yourvoice
-REDIS_URL=redis://localhost:6379/0
 
 SECRET_KEY=replace_me
 SESSION_COOKIE_NAME=yourvoice_session
@@ -207,14 +206,21 @@ STORAGE_ACCESS_KEY=...
 STORAGE_SECRET_KEY=...
 STORAGE_ENDPOINT=...
 
-LLM_PROVIDER=openai
-LLM_API_KEY=...
-LLM_BASE_URL=...
+AWS_REGION=us-east-1
+TRAINING_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/<account>/yourvoice-training-jobs
+TRAINING_CALLBACK_TOKEN=replace_me
+
+VLLM_BASE_URL=http://10.0.x.10:8000
+VLLM_API_KEY=...
 
 CHAT_MEMORY_RECENT_MESSAGES=12
 CHAT_MEMORY_SUMMARY_TRIGGER_COUNT=20
 CHAT_MEMORY_SUMMARY_MAX_CHARS=4000
 ```
+
+Production AWS training uses SQS + ASG. Do not add a Redis training queue for the AWS path.
+`STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` are only for local or non-EC2 storage adapters; EC2
+production should use IAM instance roles.
 
 ---
 
@@ -388,10 +394,11 @@ loras
 说明：
 
 - LoRA row 是前端可见的版本记录。
-- `lora_status` 取值为 `created`, `training`, `succeed`, `error`, `canceled`, `deleted`。
+- `lora_status` 取值为 `created`, `queued`, `running`, `succeeded`, `failed`, `canceled`,
+  `deleted`。
 - `created` 表示 version 已创建但还没有提交 GPU training job。
 - 训练中、失败、取消的 row 也可以存在，方便前端展示状态和文件列表。
-- 只有 `succeed` 的 row 可以被激活、选中用于 chat generation。
+- 只有 `succeeded` 的 row 可以被激活、选中用于 chat generation。
 - `save_path` 只在训练成功后指向 adapter artifact。
 - `(set_id, version)` 唯一。
 - 用户可见的 version label 是 text，可由用户编辑；frontend 可以建议 `V1` / `V2`
@@ -447,23 +454,35 @@ training_jobs
 - status
 - error_message
 - created_at
+- queued_at
+- started_at
+- last_heartbeat_at
 - ended_at
+- instance_id
+- dataset_s3_uri
+- adapter_s3_uri
+- checkpoint_prefix
+- metrics_path
+- cancel_requested_at
 ```
 
 `status` 取值：
 
-- `training`
-- `succeed`
-- `error`
+- `queued`
+- `running`
+- `succeeded`
+- `failed`
 - `canceled`
 
 说明：
 
 - 前端主要读取 training status。
-- 失败训练可以保留 `loras.lora_status=error`。
+- 失败训练可以保留 `loras.lora_status=failed`。
 - 取消训练应写入 `training_jobs.status=canceled`，并同步
   `loras.lora_status=canceled`。
 - 失败原因写入 `training_jobs.error_message`。
+- `dataset_s3_uri` 指向 `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`。
+- `adapter_s3_uri` 指向 `s3://<bucket>/adapters/{user_id}/{job_id}/`。
 - 训练成功、失败或取消后，backend-controlled storage 中的 source file 内容都应删除；
   DB 只保留 source file metadata。新的训练/version 需要重新上传 source 文件。
 
@@ -1130,7 +1149,7 @@ backend 规则：
 - API 使用 `displayVersion` 表示用户可见、可编辑的版本 label；
 - frontend 可以基于已有版本建议 `V1` / `V2`；
 - 创建 version 后初始状态为 `created`，不能激活或用于 chat；
-- 提交 GPU training job 成功后，状态进入 `training`。
+- 提交 GPU training job 成功入队后，状态进入 `queued`。
 
 ## 10.16.1 提交版本训练任务
 
@@ -1140,34 +1159,100 @@ backend 行为：
 
 1. 校验 style/version 属于当前用户；
 2. 校验 version 处于 `created` 或允许重试的失败状态；
-3. 校验 source upload batch 已完成；
-4. 调用 GPU training service；
-5. 保存 GPU 返回的 `gpu_job_id`；
-6. 写入 `training_jobs.status=training`；
-7. 同步 `loras.lora_status=training`。
+3. 校验 presigned S3 source upload 已 complete；
+4. 创建或复用幂等 `training_jobs` 记录；
+5. 生成 SQS training message；
+6. `SendMessage` 到 `TRAINING_QUEUE_URL`；
+7. 写入 `training_jobs.status=queued`；
+8. 同步 `loras.lora_status=queued`。
+
+SQS message 必须包含：
+
+```json
+{
+  "jobId": "job_uuid",
+  "userId": "user_uuid",
+  "loraId": "lora_uuid",
+  "modelId": "model_uuid",
+  "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+  "adapterOutputPrefix": "s3://bucket/adapters/user_uuid/job_uuid/",
+  "trainingLogPrefix": "s3://bucket/training-logs/job_uuid/",
+  "checkpointPrefix": "s3://bucket/checkpoints/job_uuid/",
+  "callbackPath": "/api/v1/internal/training-jobs/job_uuid/status"
+}
+```
+
+Backend 不调用 `RunInstances`，不写 Launch Template，也不直接连接 training GPU。
+
+## 10.16.2 训练状态回调
+
+`POST /api/v1/internal/training-jobs/{jobId}/status`
+
+这是已确认的 training-agent 内部回调路径。训练机通过它上报 heartbeat、进度和 terminal
+result；实现必须保持幂等。
+
+Request body:
+
+```json
+{
+  "status": "running",
+  "instanceId": "i-0123456789abcdef0",
+  "progressPct": 42.5,
+  "adapterS3Uri": null,
+  "trainingLogPath": "s3://bucket/training-logs/job_uuid/stdout.log",
+  "metricsS3Uri": "s3://bucket/training-logs/job_uuid/metrics.json",
+  "errorMessage": null
+}
+```
+
+`adapterS3Uri` is required when `status=succeeded`.
+`errorMessage` is required when `status=failed`.
+
+状态迁移：
+
+```text
+queued -> running -> succeeded
+queued -> running -> failed
+queued -> canceled
+queued -> running -> canceled
+```
+
+Backend 行为：
+
+1. 校验 callback token 或等价内部鉴权；
+2. 根据 `jobId` 查找 `training_jobs`；
+3. 重复 terminal callback 直接返回 200；
+4. `running` 更新 `last_heartbeat_at`、`instance_id`、`training_jobs.status=running`、
+   `loras.lora_status=running`；
+5. `succeeded` 更新 `training_jobs.status=succeeded`、`loras.lora_status=succeeded`、
+   `loras.save_path=adapterS3Uri`、`ended_at`；
+6. `failed` 更新 `training_jobs.status=failed`、`loras.lora_status=failed`、
+   `error_message`、`ended_at`；
+7. `canceled` 更新 `training_jobs.status=canceled`、`loras.lora_status=canceled`、`ended_at`。
 
 ## 10.17 激活版本
 
-只有 `succeed` / `ready` 的 LoRA 版本可用于 chat generation。
+只有 `succeeded` / `ready` 的 LoRA 版本可用于 chat generation。
 
 backend 行为：
 
 1. 校验版本属于当前用户；
 2. 校验 `lora_status` 可用；
-3. 只有 `succeed` 的 LoRA 版本可激活；
+3. 只有 `succeeded` 的 LoRA 版本可激活；
 4. 将 style profile 的 active version pointer 指向该 `lora_id`；
 5. backend generation 时再次校验 LoRA base model、version 和 chat model 匹配。
 
 ## 10.18 取消训练任务
 
-只有已提交 GPU 的 `training` job 可取消。
+只有 `queued` 或 `running` job 可取消。
 
 backend 行为：
 
 1. 标记 `training_jobs.status = canceled`
 2. 同步 `loras.lora_status = canceled`
-3. 若外部训练平台已发起，调用 provider cancel
-4. 删除 backend-controlled storage 中的 source file 内容，只保留 DB metadata
+3. 记录 `cancel_requested_at`
+4. 不直接连接 training GPU；worker 通过 backend 状态/取消检查协作停止
+5. 删除临时 source object 内容，只保留 DB metadata 和 durable dataset metadata
 
 ## 10.19 删除 Style / Version
 
@@ -1214,6 +1299,9 @@ backend 行为：
 
 ## 11.2 推荐上传流程
 
+生产方案已确认使用 presigned S3 direct upload。FastAPI 只签发 URL、校验完成状态并保存 metadata；
+不在生产路径代理训练文件字节。
+
 ### 第一步：申请上传
 
 `POST /api/v1/source-files/presign`
@@ -1236,20 +1324,34 @@ backend 行为：
 
 ```json
 {
-  "data": [
-    {
-      "sourceId": "src_1",
-      "uploadUrl": "https://...",
-      "headers": {}
-    }
-  ]
+  "data": {
+    "datasetId": "dataset_uuid",
+    "files": [
+      {
+        "sourceId": "src_1",
+        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_1/founder-posts.md",
+        "uploadUrl": "https://...",
+        "headers": {}
+      }
+    ]
+  }
 }
 ```
 
 ### 第二步：前端直传对象存储
 
-- S3 / MinIO / Supabase Storage 均可；
+- AWS production uses S3;
 - 文件内容是临时训练输入，训练流程结束后可以删除。
+
+最终训练任务消费的数据集路径必须按新 AWS 格式组织：
+
+```text
+s3://<bucket>/datasets/{user_id}/{dataset_id}/raw.jsonl
+s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
+```
+
+上传的原始 source object 可以是临时 staging object；训练任务入队前，backend 或离线处理流程必须能得到
+`processed.jsonl` 的 S3 URI。
 
 ### 第三步：确认上传完成
 
@@ -1268,15 +1370,20 @@ backend 行为：
 
 ```json
 {
-  "data": [
-    {
-      "id": "src_1",
-      "sourceFileListId": "file_list_1",
-      "filename": "founder-posts.md",
-      "uploadedAt": "2026-06-18T10:00:00Z",
-      "sizeBytes": 12345
-    }
-  ]
+  "data": {
+    "datasetId": "dataset_uuid",
+    "sourceFileListId": "file_list_1",
+    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+    "files": [
+      {
+        "id": "src_1",
+        "filename": "founder-posts.md",
+        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_1/founder-posts.md",
+        "uploadedAt": "2026-06-18T10:00:00Z",
+        "sizeBytes": 12345
+      }
+    ]
+  }
 }
 ```
 
@@ -1288,22 +1395,32 @@ backend 行为：
 
 1. API 创建 LoRA version；
 2. 创建 `source_file_lists` 和 `source_files`；
-3. 创建 `training_jobs` 记录，状态 `training`；
-4. 推送到 Redis queue；
-5. worker 异步执行训练；
-6. 训练完成后更新：
+3. 确认 presigned S3 upload 已完成并生成 `datasets/{user_id}/{dataset_id}/processed.jsonl`；
+4. 创建或复用 `training_jobs` 记录，状态 `queued`；
+5. 推送到 SQS training queue；
+6. Training ASG worker 消费 SQS 并异步执行训练；
+7. Worker 通过 `POST /api/v1/internal/training-jobs/{jobId}/status` 上报 `running` /
+   terminal status；
+8. 训练完成后更新：
    - `training_jobs.status`
    - `loras.lora_status`
    - `loras.save_path`
-7. 训练流程结束后可以删除上传文件内容。
+9. 训练流程结束后可以删除临时 source object，保留 durable dataset metadata。
 
-可选队列方案：
+Adapter / logs / checkpoints 必须按 AWS 文档固定格式写入：
 
-- `arq`
-- `rq`
-- `celery`
+```text
+s3://<bucket>/adapters/{user_id}/{job_id}/adapter_config.json
+s3://<bucket>/adapters/{user_id}/{job_id}/adapter_model.safetensors
+s3://<bucket>/adapters/{user_id}/{job_id}/metadata.json
+s3://<bucket>/training-logs/{job_id}/stdout.log
+s3://<bucket>/training-logs/{job_id}/stderr.log
+s3://<bucket>/training-logs/{job_id}/metrics.json
+s3://<bucket>/checkpoints/{job_id}/checkpoint-*/
+```
 
-如果项目倾向简单，优先推荐 `arq`。
+Do not use Redis / `arq` / `rq` / `celery` for AWS production training dispatch. The confirmed
+queue is SQS and ASG scales from queue depth.
 
 ## 11.4 Markdown 下载策略
 

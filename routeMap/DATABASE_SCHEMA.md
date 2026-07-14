@@ -143,7 +143,7 @@ voice_lora_sets n:0/1 loras through active_lora_id
 
 ### 2.4 `loras`
 
-LoRA version record. A row can represent a version that is created, training, succeeded, failed,
+LoRA version record. A row can represent a version that is created, queued, running, succeeded, failed,
 canceled, or deleted.
 
 SQL fields:
@@ -168,7 +168,8 @@ Constraints, indexes, and triggers:
 - `version` must be positive.
 - `lora_name` must not be blank.
 - `display_version` must not be blank.
-- `lora_status` must be `created`, `training`, `succeed`, `error`, `canceled`, or `deleted`.
+- `lora_status` must be `created`, `queued`, `running`, `succeeded`, `failed`, `canceled`, or
+  `deleted`.
 - `(set_id, version)` is unique.
 - Indexes exist on `set_id`, `base_model_id`, and `lora_status`.
 - `trg_loras_updated_at` maintains `updated_at`.
@@ -188,7 +189,7 @@ Notes:
 - `save_path` points to the adapter artifact after successful training.
 - `display_version` is user-editable UI text such as `V1` / `V2`; `version` remains internal
   ordering.
-- A created, failed, canceled, or still-training row may exist so frontend can show status and
+- A created, queued, running, failed, or canceled row may exist so frontend can show status and
   file-list history.
 
 ### 2.5 `source_file_lists`
@@ -258,17 +259,26 @@ model_id uuid not null FK models.id on delete restrict
 gpu_job_id text nullable
 training_log_path text nullable
 training_cost numeric(12, 4) nullable
-status text not null default 'training'
+status text not null default 'queued'
 error_message text nullable
 created_at timestamptz not null default now()
+queued_at timestamptz nullable
+started_at timestamptz nullable
+last_heartbeat_at timestamptz nullable
 ended_at timestamptz nullable
+instance_id text nullable
+dataset_s3_uri text nullable
+adapter_s3_uri text nullable
+checkpoint_prefix text nullable
+metrics_path text nullable
+cancel_requested_at timestamptz nullable
 ```
 
 Constraints and indexes:
 
-- `status` must be `training`, `succeed`, `error`, or `canceled`.
+- `status` must be `queued`, `running`, `succeeded`, `failed`, or `canceled`.
 - `training_cost` must be nonnegative when present.
-- Indexes exist on `model_id` and `status`.
+- Indexes exist on `model_id`, `status`, and `last_heartbeat_at`.
 
 Relationships:
 
@@ -281,6 +291,10 @@ Notes:
 
 - Failed jobs should record `error_message`.
 - API/job code should keep submissions idempotent at the service layer.
+- `adapter_s3_uri` should point at `s3://<bucket>/adapters/{user_id}/{job_id}/`.
+- `dataset_s3_uri` should point at `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`.
+- `gpu_job_id` is optional in the SQS + ASG design. The backend canonical job id is
+  `training_jobs.id`; the SQS message and S3 adapter prefix are keyed from this id.
 
 ### 2.8 `workspaces`
 
@@ -409,19 +423,22 @@ Rationale:
 1. User creates or selects a `voice_lora_sets` row.
 2. Backend creates a `loras` row with target `base_model_id`, `version`, and
    `lora_status='created'`.
-3. Backend creates one `source_file_lists` row for the LoRA and one or more `source_files` rows.
-4. Backend uploads temporary file content to the training process or temporary storage.
-5. Backend submits the version to the GPU service and creates a `training_jobs` row after the GPU
-   service accepts the request.
-6. On GPU submission, backend updates `loras.lora_status='training'` and
-   `training_jobs.status='training'`.
-7. On success, backend updates `loras.lora_status='succeed'`, `loras.save_path`, and
-   `training_jobs.status='succeed'`.
-8. On failure, backend updates `loras.lora_status='error'`, `training_jobs.status='error'`, and
+3. Frontend uploads sources by presigned S3 direct upload.
+4. Backend validates upload completion and creates one `source_file_lists` row for the LoRA and one
+   or more `source_files` rows.
+5. Backend ensures a dataset object exists at
+   `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`.
+6. Backend creates or reuses a `training_jobs` row with `status='queued'`.
+7. Backend sends an SQS message; ASG, not backend, launches training capacity.
+8. On worker heartbeat through `POST /api/v1/internal/training-jobs/{jobId}/status`, backend updates
+   `loras.lora_status='running'` and `training_jobs.status='running'`.
+9. On success, backend updates `loras.lora_status='succeeded'`, `loras.save_path`, and
+   `training_jobs.status='succeeded'`.
+10. On failure, backend updates `loras.lora_status='failed'`, `training_jobs.status='failed'`, and
    `training_jobs.error_message`.
-9. On cancel, backend updates `loras.lora_status='canceled'` and
+11. On cancel, backend updates `loras.lora_status='canceled'` and
    `training_jobs.status='canceled'`.
-10. Source file content is deleted after success, failure, or cancel while metadata rows remain.
+12. Source file content is deleted after success, failure, or cancel while metadata rows remain.
 
 ### 4.2 Create Workspace / Chat
 

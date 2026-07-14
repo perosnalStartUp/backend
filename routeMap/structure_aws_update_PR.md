@@ -1,0 +1,381 @@
+# Structure AWS Update PR
+
+Date: 2026-07-14
+
+## 1. Scope
+
+This PR document records the backend-facing AWS architecture update for training, inference,
+source upload, and LoRA artifact storage.
+
+It is based on:
+
+- `routeMap/API_DESIGN_PR.md`
+- `routeMap/BACKEND_FASTAPI_DEV_DOC.md`
+- `routeMap/DATABASE_SCHEMA.md`
+- `routeMap/app_dev4_4_style.md`
+- `routeMap/dev4_5_todolist.md`
+- AWS structure notes in the external project design docs
+
+This file is a planning/spec document only. It does not imply backend code has already been
+modified.
+
+## 2. Executive Summary
+
+The backend moves from a local MVP training placeholder toward an AWS production structure:
+
+1. Source uploads use presigned S3 direct upload.
+2. Backend submits training jobs to SQS.
+3. Training capacity is managed by ASG, not by backend `RunInstances`.
+4. Training workers report status back to backend through an internal POST endpoint.
+5. RDS writes remain backend-only.
+6. Inference remains backend to self-hosted vLLM with selected LoRA adapter.
+7. Training and LoRA statuses migrate to `queued`, `running`, `succeeded`, `failed`, `canceled`.
+
+The old callback candidate `GET /api/v1/GetTrainingStats` is rejected. The confirmed path is:
+
+```text
+POST /api/v1/internal/training-jobs/{jobId}/status
+```
+
+## 3. Final Decisions
+
+### 3.1 Training Dispatch
+
+Use AWS SQS + Auto Scaling Group.
+
+Backend responsibilities:
+
+- validate user owns style/version;
+- validate source upload has completed;
+- create or reuse one idempotent `training_jobs` row;
+- send exactly one SQS message per backend job;
+- update DB through status callback;
+- perform zombie cleanup through tagged EC2 termination only.
+
+Backend must not:
+
+- call `ec2:RunInstances`;
+- modify Launch Templates;
+- hold `iam:PassRole`;
+- connect directly to training instances;
+- give training instances DB credentials.
+
+### 3.2 Source Upload
+
+Use presigned S3 direct upload for production.
+
+FastAPI signs upload URLs, validates completion, and persists metadata. It must not proxy training
+file bytes in the AWS path.
+
+### 3.3 Status State Machine
+
+`training_jobs.status` must use:
+
+```text
+queued, running, succeeded, failed, canceled
+```
+
+`loras.lora_status` should use:
+
+```text
+created, queued, running, succeeded, failed, canceled, deleted
+```
+
+Valid training transitions:
+
+```text
+queued -> running -> succeeded
+queued -> running -> failed
+queued -> canceled
+queued -> running -> canceled
+```
+
+Do not use old production API names:
+
+```text
+training, succeed, error
+```
+
+### 3.4 Training Status Callback
+
+Confirmed endpoint:
+
+```text
+POST /api/v1/internal/training-jobs/{jobId}/status
+```
+
+This is an internal mutation endpoint called by training workers.
+
+Request body:
+
+```json
+{
+  "status": "running",
+  "instanceId": "i-0123456789abcdef0",
+  "progressPct": 42.5,
+  "adapterS3Uri": null,
+  "trainingLogPath": "s3://bucket/training-logs/job_uuid/stdout.log",
+  "metricsS3Uri": "s3://bucket/training-logs/job_uuid/metrics.json",
+  "errorMessage": null
+}
+```
+
+Rules:
+
+- `adapterS3Uri` is required when `status=succeeded`.
+- `errorMessage` is required when `status=failed`.
+- repeated terminal callbacks must be idempotent and return success after confirming stored state;
+- callback must require internal auth, for example a shared token or equivalent private mechanism.
+
+## 4. S3 Layout
+
+The AWS object layout is fixed:
+
+```text
+s3://<bucket>/
+├── datasets/{user_id}/{dataset_id}/raw.jsonl
+├── datasets/{user_id}/{dataset_id}/processed.jsonl
+├── adapters/{user_id}/{job_id}/adapter_config.json
+├── adapters/{user_id}/{job_id}/adapter_model.safetensors
+├── adapters/{user_id}/{job_id}/metadata.json
+├── training-logs/{job_id}/stdout.log
+├── training-logs/{job_id}/stderr.log
+├── training-logs/{job_id}/metrics.json
+└── checkpoints/{job_id}/checkpoint-*/
+```
+
+Important:
+
+- `datasets/{user_id}/{dataset_id}/processed.jsonl` is the training input URI passed to SQS.
+- `adapters/{user_id}/{job_id}/` is the canonical adapter output prefix.
+- Adapter output is keyed by backend `job_id`, not `adapter_id`, so retries remain idempotent.
+- Checkpoints can have lifecycle expiration.
+
+## 5. API Contract Updates
+
+### 5.1 Presign Source Upload
+
+```text
+POST /api/v1/source-files/presign
+```
+
+Response shape:
+
+```json
+{
+  "data": {
+    "datasetId": "dataset_uuid",
+    "files": [
+      {
+        "sourceId": "src_uuid",
+        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_uuid/founder-posts.md",
+        "uploadUrl": "https://...",
+        "headers": {}
+      }
+    ]
+  }
+}
+```
+
+### 5.2 Complete Source Upload
+
+```text
+POST /api/v1/source-files/complete
+```
+
+Response shape:
+
+```json
+{
+  "data": {
+    "datasetId": "dataset_uuid",
+    "sourceFileListId": "file_list_uuid",
+    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+    "files": [
+      {
+        "id": "src_uuid",
+        "filename": "founder-posts.md",
+        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_uuid/founder-posts.md",
+        "uploadedAt": "2026-07-14T20:00:00Z",
+        "sizeBytes": 12345
+      }
+    ]
+  }
+}
+```
+
+### 5.3 Submit Training Job
+
+```text
+POST /api/v1/styles/{styleId}/versions/{versionId}/training-jobs
+```
+
+Response shape:
+
+```json
+{
+  "data": {
+    "jobId": "job_uuid",
+    "status": "queued",
+    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+    "adapterOutputPrefix": "s3://bucket/adapters/user_uuid/job_uuid/"
+  }
+}
+```
+
+### 5.4 Training Status Callback
+
+```text
+POST /api/v1/internal/training-jobs/{jobId}/status
+```
+
+Response shape:
+
+```json
+{
+  "data": {
+    "jobId": "job_uuid",
+    "status": "running",
+    "accepted": true
+  }
+}
+```
+
+## 6. SQS Message Contract
+
+Backend sends one message containing:
+
+```json
+{
+  "jobId": "job_uuid",
+  "userId": "user_uuid",
+  "loraId": "lora_uuid",
+  "modelId": "model_uuid",
+  "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+  "adapterOutputPrefix": "s3://bucket/adapters/user_uuid/job_uuid/",
+  "trainingLogPrefix": "s3://bucket/training-logs/job_uuid/",
+  "checkpointPrefix": "s3://bucket/checkpoints/job_uuid/",
+  "callbackPath": "/api/v1/internal/training-jobs/job_uuid/status"
+}
+```
+
+Idempotency rule:
+
+- resubmitting the same backend `jobId` must not create a duplicate LoRA adapter;
+- retries must write to the same adapter prefix;
+- repeated success callbacks must not create duplicate DB side effects.
+
+## 7. Database Updates Required
+
+### 7.1 `loras`
+
+Update `lora_status` check constraint to:
+
+```text
+created, queued, running, succeeded, failed, canceled, deleted
+```
+
+Only `succeeded` versions can be activated or used by chat generation.
+
+### 7.2 `training_jobs`
+
+Update `status` check constraint to:
+
+```text
+queued, running, succeeded, failed, canceled
+```
+
+Add or formalize these fields:
+
+```text
+queued_at timestamptz nullable
+started_at timestamptz nullable
+last_heartbeat_at timestamptz nullable
+ended_at timestamptz nullable
+instance_id text nullable
+dataset_s3_uri text nullable
+adapter_s3_uri text nullable
+checkpoint_prefix text nullable
+metrics_path text nullable
+cancel_requested_at timestamptz nullable
+```
+
+Recommended indexes:
+
+```text
+training_jobs(status)
+training_jobs(last_heartbeat_at)
+training_jobs(model_id)
+```
+
+### 7.3 Source Upload Metadata
+
+The existing `source_files.file_path_server` can temporarily hold S3 object keys, but a clearer
+future migration may add an explicit `object_key` column.
+
+If uploads happen before a LoRA row exists, add staging tables through Alembic:
+
+```text
+source_upload_batches
+source_upload_files
+```
+
+Do not add tables without a migration.
+
+## 8. Backend Implementation Plan
+
+1. Add settings:
+   - `AWS_REGION`
+   - `AWS_S3_BUCKET`
+   - `TRAINING_QUEUE_URL`
+   - `TRAINING_CALLBACK_TOKEN`
+   - `VLLM_BASE_URL`
+2. Add AWS service adapters:
+   - S3 presign and object validation
+   - SQS send message
+   - EC2 tagged zombie termination
+3. Add source upload endpoints:
+   - `POST /api/v1/source-files/presign`
+   - `POST /api/v1/source-files/complete`
+4. Add training service and endpoint:
+   - `POST /api/v1/styles/{styleId}/versions/{versionId}/training-jobs`
+5. Add internal callback endpoint:
+   - `POST /api/v1/internal/training-jobs/{jobId}/status`
+6. Add Alembic migration for status enums and job tracking fields.
+7. Update chat generation checks to require `loras.lora_status='succeeded'`.
+8. Add tests for status transitions and idempotent callbacks.
+
+## 9. Non-Goals
+
+- Do not implement EC2 Launch Template management in backend.
+- Do not add backend `RunInstances`.
+- Do not let training workers access RDS.
+- Do not use Redis / `arq` / `rq` / `celery` for AWS production training dispatch.
+- Do not put closed-source LLM calls in live generation.
+- Do not add an `outputs` table for generated markdown.
+
+## 10. Acceptance Criteria
+
+- Source files can be uploaded via presigned S3 URL.
+- Training job submission creates or reuses one idempotent `training_jobs` row.
+- Training submission sends one SQS message with the fixed S3 prefixes.
+- `training_jobs.status` uses only `queued`, `running`, `succeeded`, `failed`, `canceled`.
+- `loras.lora_status` uses only `created`, `queued`, `running`, `succeeded`, `failed`,
+  `canceled`, `deleted`.
+- Worker callbacks update DB only through backend.
+- Repeated terminal callbacks are idempotent.
+- Failed jobs always persist `error_message`.
+- Chat generation rejects non-`succeeded` LoRA versions.
+- Backend never exposes DB credentials to training or inference instances.
+
+## 11. Open Questions
+
+1. Whether to add explicit source upload staging tables now, or bind presigned uploads only after a
+   LoRA version exists.
+2. Whether `source_files.file_path_server` should be renamed or supplemented with `object_key`.
+3. Whether dataset conversion to `processed.jsonl` happens in backend, a separate offline worker,
+   or the training worker before training starts.
+4. Whether callback auth uses a shared token header, SigV4, or another internal mechanism.
+5. Whether cancel should expose a worker-visible `GET /api/v1/internal/training-jobs/{jobId}` check
+   endpoint, or piggyback cancellation state on status callback responses.
+

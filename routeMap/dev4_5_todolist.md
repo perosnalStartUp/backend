@@ -145,6 +145,29 @@ The training-side saved file is always Markdown. For converted Word uploads, `so
 `source_files.file_path_server`, and `source_files.file_size` refer to the generated `.md` file, while
 `source_files.file_path_local` can preserve the user's original local path.
 
+### Updated AWS Decision - 2026-07-14
+
+Production source upload must move to presigned S3 direct upload. FastAPI should no longer proxy
+training file bytes in the production path.
+
+Target object layout follows the AWS architecture docs:
+
+```text
+s3://<bucket>/
+├── datasets/{user_id}/{dataset_id}/raw.jsonl
+├── datasets/{user_id}/{dataset_id}/processed.jsonl
+├── adapters/{user_id}/{job_id}/adapter_config.json
+├── adapters/{user_id}/{job_id}/adapter_model.safetensors
+├── adapters/{user_id}/{job_id}/metadata.json
+├── training-logs/{job_id}/stdout.log
+├── training-logs/{job_id}/stderr.log
+├── training-logs/{job_id}/metrics.json
+└── checkpoints/{job_id}/checkpoint-*/
+```
+
+`adapters/{user_id}/{job_id}/` is the canonical adapter output prefix. Do not key adapter output by
+`adapter_id`; retried submissions for the same backend job must target the same prefix.
+
 ### Implemented Request Shape
 
 `POST /api/v1/source/upload` uses `multipart/form-data`:
@@ -163,11 +186,15 @@ loraId required UUID query param
 
 ### Remaining Work
 
-1. Replace local file write with S3 object write when production storage is ready.
-2. Decide whether browser uploads should eventually use presigned direct-to-S3 URLs.
-3. Decide whether source upload should stay LoRA-bound or introduce staging batches before LoRA
-   creation.
-4. Add cleanup for local/S3 file content after training terminal states.
+1. Replace local file write with presigned S3 direct upload.
+2. Add `POST /api/v1/source-files/presign`.
+3. Add `POST /api/v1/source-files/complete`.
+4. Persist S3 object metadata in `source_files.file_path_server` or a future explicit object-key
+   column.
+5. Bind completed uploads to a dataset id and pass `datasets/{user_id}/{dataset_id}/processed.jsonl`
+   to training jobs.
+6. Add cleanup for temporary source objects after training terminal states while keeping dataset
+   metadata durable.
 
 ### Design Note
 
@@ -180,12 +207,16 @@ these must be decided before implementation:
 - create the LoRA version before presign, then bind uploads directly to that LoRA, or
 - use temporary object keys and only persist metadata during `complete`.
 
+Decision update: production uses presigned S3. If uploads must happen before the LoRA row exists,
+prefer a staging upload batch through Alembic; otherwise create the LoRA version first and bind
+presigned uploads directly to that LoRA.
+
 Do not add tables without an Alembic migration and an explicit schema decision.
 
 ### Acceptance Criteria
 
 - Frontend can upload actual training files without proxying file bytes through FastAPI.
-- Backend can later pass uploaded object keys or paths to the training provider.
+- Backend can pass S3 dataset and adapter prefixes to the training queue.
 - Source metadata remains available for version history.
 - Source file content can be deleted after training success, failure, or cancel.
 
@@ -194,42 +225,59 @@ Do not add tables without an Alembic migration and an explicit schema decision.
 ### Missing
 
 - `POST /api/v1/styles/{style_id}/versions/{version_id}/training-jobs`
-- GPU training provider client.
-- Redis/worker queue.
+- SQS training producer.
 - Idempotent training submission.
 - Training job success/failure update flow.
+- Internal training status callback: `POST /api/v1/internal/training-jobs/{jobId}/status`.
 
-Current `POST /api/v1/training-jobs/{job_id}/cancel` only updates DB state. It does not call a GPU
-provider.
+Current `POST /api/v1/training-jobs/{job_id}/cancel` only updates DB state. In the AWS design,
+backend does not call training instances directly because training GPUs have no inbound route.
 
 ### Required Work
 
 1. Add `TrainingService`.
-2. Add provider interface for:
-   - submit training
-   - cancel training
-   - poll or receive status updates
-3. Add queue/worker layer, likely `arq`, `rq`, or `celery`.
+2. Add AWS clients for:
+   - SQS `SendMessage`
+   - S3 presign / object metadata validation
+   - EC2 tagged terminate for zombie cleanup
+3. Add SQS message builder for the training agent.
 4. Implement submission endpoint.
 5. Validate current user owns style/version.
-6. Validate version state is `created` or retry-allowed `error`.
+6. Validate version state is `created` or retry-allowed `failed`.
 7. Validate source files are uploaded and usable.
-8. Submit training to GPU provider.
-9. Store `training_jobs.gpu_job_id`.
+8. Create or reuse an idempotent `training_jobs` row.
+9. Send one SQS message that includes `jobId`, `userId`, `loraId`, `modelId`, `datasetS3Uri`,
+   `adapterOutputPrefix`, `trainingLogPrefix`, and callback path.
 10. Set:
-    - `training_jobs.status = 'training'`
-    - `loras.lora_status = 'training'`
-11. On success, set:
-    - `training_jobs.status = 'succeed'`
-    - `loras.lora_status = 'succeed'`
+    - `training_jobs.status = 'queued'`
+    - `loras.lora_status = 'queued'`
+11. On worker heartbeat/start through `POST /api/v1/internal/training-jobs/{jobId}/status`, set:
+    - `training_jobs.status = 'running'`
+    - `loras.lora_status = 'running'`
+12. On success callback, set:
+    - `training_jobs.status = 'succeeded'`
+    - `loras.lora_status = 'succeeded'`
     - `loras.save_path`
-12. On failure, set:
-    - `training_jobs.status = 'error'`
+13. On failure callback, set:
+    - `training_jobs.status = 'failed'`
     - `training_jobs.error_message`
-    - `loras.lora_status = 'error'`
-13. On cancel, call provider cancel when `gpu_job_id` exists, then set:
+    - `loras.lora_status = 'failed'`
+14. On cancel, use cooperative cancellation:
     - `training_jobs.status = 'canceled'`
     - `loras.lora_status = 'canceled'`
+
+`training_jobs.status` must migrate to exactly:
+
+```text
+queued, running, succeeded, failed, canceled
+```
+
+`loras.lora_status` should use the same job-facing states plus `created` and `deleted` for version
+lifecycle boundaries.
+
+`POST /api/v1/internal/training-jobs/{jobId}/status` is the confirmed training-agent callback path.
+It is internal, idempotent, and JSON-body based. Expected body fields include `status`,
+`instanceId`, `progressPct`, `adapterS3Uri`, `trainingLogPath`, `errorMessage`, and `metricsS3Uri`.
 
 ### Acceptance Criteria
 
@@ -237,7 +285,7 @@ provider.
 - Failed jobs always record `error_message`.
 - Canceled jobs use `canceled`, not generic `error`.
 - Source file contents are cleaned up after terminal states while metadata remains.
-- Tests cover created -> training -> succeed/error/canceled transitions.
+- Tests cover created -> queued -> running -> succeeded/failed/canceled transitions.
 
 ## P1: Compatibility Routes
 

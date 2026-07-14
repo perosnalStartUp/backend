@@ -199,7 +199,7 @@ Behavior:
 - Verify workspace belongs to current user.
 - Verify `models.id` exists and `model_status='active'`.
 - Verify `loras.id` belongs to one of the user's `voice_lora_sets`.
-- Verify `loras.lora_status='succeed'` before allowing chat generation use.
+- Verify `loras.lora_status='succeeded'` before allowing chat generation use.
 - Verify `loras.base_model_id == modelId`.
 - Create `chats` row.
 

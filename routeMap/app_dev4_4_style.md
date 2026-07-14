@@ -44,12 +44,12 @@ Related source-of-truth documents:
 
 ### 4.1 Version Visibility
 
-Style versions in `created`, `training`, `error`, `canceled`, or `deleted` states are not usable
+Style versions in `created`, `queued`, `running`, `failed`, `canceled`, or `deleted` states are not usable
 for generation.
 
-Normal version history should show `created`, `training`, `error`, and `canceled` versions so the
+Normal version history should show `created`, `queued`, `running`, `failed`, and `canceled` versions so the
 user can see what happened. Normal selectors must hide `deleted` versions and must not allow any
-non-`succeed` version to be activated or used for chat.
+non-`succeeded` version to be activated or used for chat.
 
 ### 4.2 Cancel Is a Real State
 
@@ -82,7 +82,7 @@ API response naming should remain product-facing:
 }
 ```
 
-Only `succeed` LoRA versions can become active.
+Only `succeeded` LoRA versions can become active.
 
 ### 4.4 Version Display Label
 
@@ -156,7 +156,7 @@ Implementation note: this FK may require a separate migration step because `voic
 Update status enum/check constraint:
 
 ```text
-lora_status IN ('created', 'training', 'succeed', 'error', 'canceled', 'deleted')
+lora_status IN ('created', 'queued', 'running', 'succeeded', 'failed', 'canceled', 'deleted')
 ```
 
 Add or formalize user-editable display label:
@@ -194,6 +194,20 @@ source_upload_files
 - object_key text nullable
 - file_status text not null
 - uploaded_at timestamptz nullable
+```
+
+Production upload uses presigned S3 direct upload. `object_key` stores the S3 object key issued by
+`POST /api/v1/source-files/presign`, for example:
+
+```text
+datasets/{user_id}/{dataset_id}/source/{source_id}/founder-posts.md
+```
+
+After upload completion, backend must be able to reference:
+
+```text
+s3://<bucket>/datasets/{user_id}/{dataset_id}/raw.jsonl
+s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
 ```
 
 After a style/version is created, the completed batch is converted or attached to:
@@ -375,8 +389,9 @@ Response:
 {
   "data": {
     "jobId": "job_uuid",
-    "gpuJobId": "gpu_job_123",
-    "status": "training"
+    "status": "queued",
+    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
+    "adapterOutputPrefix": "s3://bucket/adapters/user_uuid/job_uuid/"
   }
 }
 ```
@@ -385,11 +400,17 @@ Backend behavior:
 
 - validate current user owns the style/version;
 - validate version is `created` or a retry-allowed failed state;
-- validate upload batch is complete;
-- call GPU training provider;
-- store `gpu_job_id`;
-- set `training_jobs.status = 'training'`;
-- set `loras.lora_status = 'training'`.
+- validate presigned S3 upload is complete;
+- create or reuse one idempotent `training_jobs` row;
+- send one SQS training message;
+- set `training_jobs.status = 'queued'`;
+- set `loras.lora_status = 'queued'`.
+
+Training workers report progress and terminal state through:
+
+```text
+POST /api/v1/internal/training-jobs/{jobId}/status
+```
 
 ### 6.7 `POST /api/v1/styles/{styleId}/versions/{versionId}/activate`
 
@@ -397,7 +418,7 @@ Activate a succeeded LoRA version.
 
 Rules:
 
-- only `succeed` versions can be activated;
+- only `succeeded` versions can be activated;
 - version must belong to current user;
 - version base model must match the model that will use it;
 - response returns style id and active version id.
@@ -467,9 +488,9 @@ Rules:
 - `GET /base-models` returns active manually-entered DB models.
 - `GET /styles` returns summary rows, not nested versions.
 - Creating style/version produces `created` LoRA rows and source metadata.
-- Training submission stores the GPU returned job id and moves version/job to `training`.
+- Training submission sends one SQS message and moves version/job to `queued`.
 - Cancel moves both job and LoRA to `canceled`.
-- Activation rejects every status except `succeed`.
+- Activation rejects every status except `succeeded`.
 - Delete is soft delete and does not break chats that reference historical LoRA versions.
 - Source file contents are not assumed to exist after success, failure, or cancel.
 - Runtime generation keeps enforcing model and version compatibility.

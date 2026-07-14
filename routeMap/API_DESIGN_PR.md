@@ -790,11 +790,12 @@ Important:
   display label and a separate internal ordering value;
 - creating a version makes it visible immediately in a non-usable pre-training state
   such as `created` / `draft`;
-- the version cannot be activated or used for chat until training succeeds.
+- the version cannot be activated or used for chat until training reaches `succeeded`.
 
 ### `POST /api/v1/styles/{styleId}/versions/{versionId}/training-jobs`
 
-Submit an existing style version to the GPU training service.
+Submit an existing style version to the AWS SQS training queue. Backend does not start EC2
+instances directly.
 
 Request:
 
@@ -810,8 +811,9 @@ Response:
 {
   "data": {
     "jobId": "job_789",
-    "gpuJobId": "gpu_job_456",
-    "status": "training"
+    "status": "queued",
+    "datasetS3Uri": "s3://bucket/datasets/user_123/dataset_456/processed.jsonl",
+    "adapterOutputPrefix": "s3://bucket/adapters/user_123/job_789/"
   }
 }
 ```
@@ -819,11 +821,65 @@ Response:
 Important:
 
 - creating the style/version and submitting GPU training are separate operations;
-- after GPU accepts the job, backend stores the returned `gpuJobId`;
-- `training_jobs.status` becomes `training`;
-- the linked `loras.lora_status` becomes `training`;
-- source file contents are deleted from backend-controlled storage after training reaches
-  success, failure, or cancel; only source metadata remains in DB.
+- backend creates or reuses one idempotent `training_jobs` row for the version;
+- backend sends one SQS message with `jobId`, `userId`, `loraId`, `modelId`, `datasetS3Uri`,
+  `adapterOutputPrefix`, `trainingLogPrefix`, `checkpointPrefix`, and `callbackPath`;
+- `training_jobs.status` becomes `queued`;
+- the linked `loras.lora_status` becomes `queued`;
+- source file contents are deleted after training reaches `succeeded`, `failed`, or `canceled`;
+  source metadata and durable dataset metadata remain in DB.
+
+Training job states are:
+
+```text
+queued -> running -> succeeded
+queued -> running -> failed
+queued -> canceled
+queued -> running -> canceled
+```
+
+Do not use the old `training` / `succeed` / `error` status names in new API responses.
+
+### `POST /api/v1/internal/training-jobs/{jobId}/status`
+
+Internal training-agent callback. This route mutates backend job state, so it uses POST and keeps the
+backend job id in the path.
+
+Request:
+
+```json
+{
+  "status": "running",
+  "instanceId": "i-0123456789abcdef0",
+  "progressPct": 42.5,
+  "adapterS3Uri": null,
+  "trainingLogPath": "s3://bucket/training-logs/job_789/stdout.log",
+  "metricsS3Uri": "s3://bucket/training-logs/job_789/metrics.json",
+  "errorMessage": null
+}
+```
+
+`adapterS3Uri` is required when `status=succeeded`.
+`errorMessage` is required when `status=failed`.
+
+Response:
+
+```json
+{
+  "data": {
+    "jobId": "job_789",
+    "status": "running",
+    "accepted": true
+  }
+}
+```
+
+Important:
+
+- this is not a public user route;
+- require callback authentication, for example a shared token or equivalent internal auth;
+- repeated terminal callbacks must return 200 after confirming the stored terminal state;
+- training instances must not connect to RDS or receive DB credentials.
 
 ### `POST /api/v1/styles/{styleId}/versions/{versionId}/activate`
 
@@ -905,15 +961,21 @@ Response:
 
 ```json
 {
-  "data": [
-    {
-      "sourceId": "src_1",
-      "uploadUrl": "https://storage.example.com/...",
-      "headers": {}
-    }
-  ]
+  "data": {
+    "datasetId": "dataset_123",
+    "files": [
+      {
+        "sourceId": "src_1",
+        "objectKey": "datasets/user_123/dataset_123/source/src_1/founder-posts.md",
+        "uploadUrl": "https://storage.example.com/...",
+        "headers": {}
+      }
+    ]
+  }
 }
 ```
+
+Production target is presigned S3 direct upload. FastAPI must not proxy file bytes in the AWS path.
 
 ### `POST /api/v1/source-files/complete`
 
@@ -930,24 +992,45 @@ Response:
 
 ```json
 {
-  "data": [
-    {
-      "id": "src_1",
-      "sourceFileListId": "file_list_123",
-      "filename": "founder-posts.md",
-      "uploadedAt": "2026-06-18T10:00:00Z",
-      "sizeBytes": 12345
-    }
-  ]
+  "data": {
+    "datasetId": "dataset_123",
+    "sourceFileListId": "file_list_123",
+    "datasetS3Uri": "s3://bucket/datasets/user_123/dataset_123/processed.jsonl",
+    "files": [
+      {
+        "id": "src_1",
+        "filename": "founder-posts.md",
+        "objectKey": "datasets/user_123/dataset_123/source/src_1/founder-posts.md",
+        "uploadedAt": "2026-06-18T10:00:00Z",
+        "sizeBytes": 12345
+      }
+    ]
+  }
 }
 ```
 
 This gives backend enough information to:
 
-- temporarily store files for GPU training;
-- feed training jobs.
+- validate S3 upload completion;
+- bind source metadata to a LoRA version;
+- pass `s3://bucket/datasets/{user_id}/{dataset_id}/processed.jsonl` to the training job.
 
-After the training flow completes, uploaded file content can be deleted. The MVP schema keeps only the lightweight file batch/file rows required for status and LoRA info display.
+After the training flow completes, temporary uploaded source content can be deleted. Durable dataset
+metadata and lightweight source rows remain for status and LoRA info display.
+
+AWS S3 layout is fixed:
+
+```text
+s3://<bucket>/datasets/{user_id}/{dataset_id}/raw.jsonl
+s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
+s3://<bucket>/adapters/{user_id}/{job_id}/adapter_config.json
+s3://<bucket>/adapters/{user_id}/{job_id}/adapter_model.safetensors
+s3://<bucket>/adapters/{user_id}/{job_id}/metadata.json
+s3://<bucket>/training-logs/{job_id}/stdout.log
+s3://<bucket>/training-logs/{job_id}/stderr.log
+s3://<bucket>/training-logs/{job_id}/metrics.json
+s3://<bucket>/checkpoints/{job_id}/checkpoint-*/
+```
 
 ## 6. Mapping: Frontend Current Contract vs Recommended Backend Contract
 
