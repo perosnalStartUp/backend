@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     vllm_base_url: str | None = None
     vllm_api_key: str | None = None
 
+    aws_account: str | None = None
+    aws_pwd: str | None = None
+    aws_s3_bucket: str | None = None
+    aws_region: str = "us-east-1"
+    source_upload_local_dir: str = ".uploads/source_files"
+    source_doc_converter_command: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
