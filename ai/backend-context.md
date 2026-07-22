@@ -81,13 +81,17 @@ VLLM_API_KEY=                  # if the inference server is auth-gated
 ## Commands `[ASSUMPTION]`
 
 ```bash
-uvicorn app.main:app --reload      # local dev
-scripts/new_migration.sh "message" # create Alembic migration after ORM schema changes
-scripts/migrate.sh                 # apply Alembic migrations
-pytest                             # tests
-ruff check .                       # lint  [ASSUMPTION]
-mypy app                           # typecheck  [ASSUMPTION]
+conda run -n appDev uvicorn app.main:app --reload           # local dev
+conda run -n appDev scripts/new_migration.sh "message"      # create migration
+conda run -n appDev scripts/migrate.sh                      # apply migrations
+conda run -n appDev python -m pytest                        # tests
+conda run -n appDev ruff check .                            # lint  [ASSUMPTION]
+conda run -n appDev mypy app                                # typecheck  [ASSUMPTION]
 ```
+
+Local development and testing are standardized on the `appDev` Conda environment.
+Do not use system Python or ad hoc virtualenvs for local backend work unless an explicit task says
+to do so.
 
 ## Database migration rule
 

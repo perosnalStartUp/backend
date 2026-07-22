@@ -30,6 +30,17 @@ If a change would violate one of these, stop and ask instead of finding a workar
 - Before renaming or restructuring any existing field, check whether it's
   part of the contract defined in API.md.
 
+## Local Development Environment
+
+- All local backend development and test commands must run inside the
+  `appDev` Conda environment.
+- Use `conda run -n appDev ...` or activate `appDev` before running Python,
+  pytest, migrations, lint, typecheck, package installation, or any other
+  local Python tooling.
+- Do not create ad hoc virtualenvs, use the system Python, or install Python
+  packages outside `appDev` for this repository unless the user explicitly
+  asks for that exception.
+
 ## Uncertainty
 
 - Never invent or estimate numbers for VRAM capacity, KV cache budget, or

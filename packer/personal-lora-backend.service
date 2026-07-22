@@ -1,0 +1,21 @@
+[Unit]
+Description=Personal LoRA FastAPI Backend
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/personal-lora-backend/.env
+
+[Service]
+Type=simple
+User=personal_lora
+Group=personal_lora
+WorkingDirectory=/opt/personal-lora-backend
+EnvironmentFile=/opt/personal-lora-backend/.env
+ExecStart=/opt/personal-lora-backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=personal-lora-backend
+
+[Install]
+WantedBy=multi-user.target

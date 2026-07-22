@@ -1,0 +1,365 @@
+name: Build AMI and Refresh Dev ASG
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: personal-lora-backend-dev-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PACKER_VERSION: "1.14.2"
+
+jobs:
+  build-ami:
+    name: Build AMI in dev account
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    outputs:
+      ami_id: ${{ steps.export_ami.outputs.ami_id }}
+      build_sha: ${{ steps.build_metadata.outputs.build_sha }}
+
+    steps:
+      - name: Checkout merged revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - name: Capture build metadata
+        id: build_metadata
+        run: |
+          set -euo pipefail
+          BUILD_SHA="$(git rev-parse HEAD)"
+          echo "build_sha=$BUILD_SHA" >> "$GITHUB_OUTPUT"
+          echo "Building commit: $BUILD_SHA"
+
+      - name: Validate required dev secrets
+        env:
+          AWS_DEV_ACCESS_KEY_ID: ${{ secrets.AWS_DEV_ACCESS_KEY_ID }}
+          AWS_DEV_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEV_SECRET_ACCESS_KEY }}
+          AWS_DEV_ACCOUNT_ID: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            AWS_DEV_ACCESS_KEY_ID \
+            AWS_DEV_SECRET_ACCESS_KEY \
+            AWS_DEV_ACCOUNT_ID \
+            AWS_REGION
+          do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name secret is required."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Configure AWS dev credentials
+        uses: aws-actions/configure-aws-credentials@v5.1.0
+        with:
+          aws-access-key-id: ${{ secrets.AWS_DEV_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_DEV_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_DEV_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
+
+      - name: Set up Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: ${{ env.PACKER_VERSION }}
+
+      - name: Package backend
+        run: |
+          set -euo pipefail
+          mkdir -p packaging
+          git archive \
+            --format=tar.gz \
+            --output packaging/personal-lora-backend.tar.gz \
+            HEAD
+
+      - name: Initialize Packer
+        run: |
+          set -euo pipefail
+          packer init ./packer
+
+      - name: Validate Packer
+        env:
+          BUILD_SHA: ${{ steps.build_metadata.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          packer validate \
+            -var "aws_region=${{ secrets.AWS_REGION }}" \
+            -var "app_archive=${{ github.workspace }}/packaging/personal-lora-backend.tar.gz" \
+            -var "git_commit_sha=$BUILD_SHA" \
+            -var "github_run_id=${{ github.run_id }}" \
+            ./packer
+
+      - name: Build AMI
+        env:
+          BUILD_SHA: ${{ steps.build_metadata.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          packer build \
+            -var "aws_region=${{ secrets.AWS_REGION }}" \
+            -var "app_archive=${{ github.workspace }}/packaging/personal-lora-backend.tar.gz" \
+            -var "git_commit_sha=$BUILD_SHA" \
+            -var "github_run_id=${{ github.run_id }}" \
+            ./packer
+
+      - name: Export AMI ID
+        id: export_ami
+        run: |
+          set -euo pipefail
+          if [ ! -f manifest.json ]; then
+            echo "::error::manifest.json was not created by Packer."
+            exit 1
+          fi
+
+          ARTIFACT_ID="$(jq -er '.builds[-1].artifact_id' manifest.json)"
+          AMI_ID="${ARTIFACT_ID##*:}"
+          if [[ ! "$AMI_ID" =~ ^ami-[0-9a-f]+$ ]]; then
+            echo "::error::Invalid AMI ID in Packer manifest."
+            exit 1
+          fi
+
+          echo "ami_id=$AMI_ID" >> "$GITHUB_OUTPUT"
+          {
+            echo "### AMI build"
+            echo ""
+            echo "- AMI ID: \`$AMI_ID\`"
+            echo "- Git commit: \`${{ steps.build_metadata.outputs.build_sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Packer manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: packer-manifest-${{ github.run_id }}
+          path: manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+  refresh-dev-asg:
+    name: Refresh all backend EC2 instances
+    needs: build-ami
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+
+    steps:
+      - name: Validate required dev deployment secrets
+        env:
+          AWS_DEV_ACCESS_KEY_ID: ${{ secrets.AWS_DEV_ACCESS_KEY_ID }}
+          AWS_DEV_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEV_SECRET_ACCESS_KEY }}
+          AWS_DEV_ACCOUNT_ID: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DEV_LAUNCH_TEMPLATE_ID: ${{ secrets.DEV_LAUNCH_TEMPLATE_ID }}
+          DEV_AUTO_SCALING_GROUP_NAME: ${{ secrets.DEV_AUTO_SCALING_GROUP_NAME }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            AWS_DEV_ACCESS_KEY_ID \
+            AWS_DEV_SECRET_ACCESS_KEY \
+            AWS_DEV_ACCOUNT_ID \
+            AWS_REGION \
+            DEV_LAUNCH_TEMPLATE_ID \
+            DEV_AUTO_SCALING_GROUP_NAME
+          do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name secret is required."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Configure AWS dev credentials
+        uses: aws-actions/configure-aws-credentials@v5.1.0
+        with:
+          aws-access-key-id: ${{ secrets.AWS_DEV_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_DEV_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_DEV_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
+
+      - name: Create Launch Template version for AMI
+        id: launch_template
+        env:
+          AMI_ID: ${{ needs.build-ami.outputs.ami_id }}
+          BUILD_SHA: ${{ needs.build-ami.outputs.build_sha }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DEV_LAUNCH_TEMPLATE_ID: ${{ secrets.DEV_LAUNCH_TEMPLATE_ID }}
+          DEV_AUTO_SCALING_GROUP_NAME: ${{ secrets.DEV_AUTO_SCALING_GROUP_NAME }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$AMI_ID" =~ ^ami-[0-9a-f]+$ ]]; then
+            echo "::error::AMI_ID is invalid."
+            exit 1
+          fi
+          if [[ ! "$DEV_LAUNCH_TEMPLATE_ID" =~ ^lt-[0-9a-f]+$ ]]; then
+            echo "::error::DEV_LAUNCH_TEMPLATE_ID must be a Launch Template ID."
+            exit 1
+          fi
+
+          ASG_JSON="$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$DEV_AUTO_SCALING_GROUP_NAME" \
+            --region "$AWS_REGION")"
+          if [ "$(jq -r '.AutoScalingGroups | length' <<< "$ASG_JSON")" -ne 1 ]; then
+            echo "::error::The configured dev Auto Scaling Group was not found."
+            exit 1
+          fi
+
+          CURRENT_TEMPLATE_ID="$(jq -r '.AutoScalingGroups[0].LaunchTemplate.LaunchTemplateId // empty' <<< "$ASG_JSON")"
+          CURRENT_VERSION="$(jq -r '.AutoScalingGroups[0].LaunchTemplate.Version // empty' <<< "$ASG_JSON")"
+          if [ -z "$CURRENT_TEMPLATE_ID" ] || [ -z "$CURRENT_VERSION" ]; then
+            echo "::error::The dev ASG must use a standard Launch Template configuration."
+            exit 1
+          fi
+          if [ "$CURRENT_TEMPLATE_ID" != "$DEV_LAUNCH_TEMPLATE_ID" ]; then
+            echo "::error::The dev ASG uses a different Launch Template."
+            exit 1
+          fi
+          if [[ ! "$CURRENT_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "::error::Terraform must configure the ASG with a numeric Launch Template version, not \$Latest or \$Default."
+            exit 1
+          fi
+
+          TEMPLATE_DATA="$(jq -cn --arg image_id "$AMI_ID" '{ImageId: $image_id}')"
+          VERSION_DESCRIPTION="personal-lora ${BUILD_SHA:0:12} run ${GITHUB_RUN_ID}"
+          NEW_VERSION="$(aws ec2 create-launch-template-version \
+            --launch-template-id "$DEV_LAUNCH_TEMPLATE_ID" \
+            --source-version "$CURRENT_VERSION" \
+            --version-description "$VERSION_DESCRIPTION" \
+            --launch-template-data "$TEMPLATE_DATA" \
+            --query 'LaunchTemplateVersion.VersionNumber' \
+            --output text \
+            --region "$AWS_REGION")"
+          if [[ ! "$NEW_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "::error::AWS did not return a valid Launch Template version."
+            exit 1
+          fi
+
+          echo "previous_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Created Launch Template version: $NEW_VERSION"
+
+      - name: Start ASG Instance Refresh
+        id: instance_refresh
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DEV_LAUNCH_TEMPLATE_ID: ${{ secrets.DEV_LAUNCH_TEMPLATE_ID }}
+          DEV_AUTO_SCALING_GROUP_NAME: ${{ secrets.DEV_AUTO_SCALING_GROUP_NAME }}
+          NEW_VERSION: ${{ steps.launch_template.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          REFRESH_REQUEST="$(jq -cn \
+            --arg asg "$DEV_AUTO_SCALING_GROUP_NAME" \
+            --arg template_id "$DEV_LAUNCH_TEMPLATE_ID" \
+            --arg version "$NEW_VERSION" \
+            '{
+              AutoScalingGroupName: $asg,
+              Strategy: "Rolling",
+              DesiredConfiguration: {
+                LaunchTemplate: {
+                  LaunchTemplateId: $template_id,
+                  Version: $version
+                }
+              },
+              Preferences: {
+                AutoRollback: true,
+                SkipMatching: true
+              }
+            }')"
+
+          REFRESH_ID="$(aws autoscaling start-instance-refresh \
+            --cli-input-json "$REFRESH_REQUEST" \
+            --query 'InstanceRefreshId' \
+            --output text \
+            --region "$AWS_REGION")"
+          if [ -z "$REFRESH_ID" ] || [ "$REFRESH_ID" = "None" ]; then
+            echo "::error::AWS did not return an Instance Refresh ID."
+            exit 1
+          fi
+
+          echo "refresh_id=$REFRESH_ID" >> "$GITHUB_OUTPUT"
+          echo "Started Instance Refresh: $REFRESH_ID"
+
+      - name: Wait for Instance Refresh
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DEV_AUTO_SCALING_GROUP_NAME: ${{ secrets.DEV_AUTO_SCALING_GROUP_NAME }}
+          REFRESH_ID: ${{ steps.instance_refresh.outputs.refresh_id }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 180); do
+            REFRESH_JSON="$(aws autoscaling describe-instance-refreshes \
+              --auto-scaling-group-name "$DEV_AUTO_SCALING_GROUP_NAME" \
+              --instance-refresh-ids "$REFRESH_ID" \
+              --region "$AWS_REGION")"
+            STATUS="$(jq -r '.InstanceRefreshes[0].Status // "NotFound"' <<< "$REFRESH_JSON")"
+            PERCENT="$(jq -r '.InstanceRefreshes[0].PercentageComplete // 0' <<< "$REFRESH_JSON")"
+            REASON="$(jq -r '.InstanceRefreshes[0].StatusReason // ""' <<< "$REFRESH_JSON")"
+            echo "Instance Refresh status: $STATUS ($PERCENT%)"
+
+            case "$STATUS" in
+              Successful)
+                exit 0
+                ;;
+              Failed|Cancelled|RollbackFailed|RollbackSuccessful)
+                echo "::error::Instance Refresh ended with status $STATUS. $REASON"
+                exit 1
+                ;;
+              Pending|InProgress|Cancelling|RollbackInProgress|Baking|NotFound)
+                sleep 30
+                ;;
+              *)
+                echo "::error::Unexpected Instance Refresh status: $STATUS. $REASON"
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "::error::Instance Refresh did not finish within 90 minutes."
+          aws autoscaling rollback-instance-refresh \
+            --auto-scaling-group-name "$DEV_AUTO_SCALING_GROUP_NAME" \
+            --region "$AWS_REGION" || true
+          exit 1
+
+      - name: Verify deployed Launch Template version
+        env:
+          AMI_ID: ${{ needs.build-ami.outputs.ami_id }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          DEV_AUTO_SCALING_GROUP_NAME: ${{ secrets.DEV_AUTO_SCALING_GROUP_NAME }}
+          NEW_VERSION: ${{ steps.launch_template.outputs.new_version }}
+          REFRESH_ID: ${{ steps.instance_refresh.outputs.refresh_id }}
+        run: |
+          set -euo pipefail
+          DEPLOYED_VERSION="$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$DEV_AUTO_SCALING_GROUP_NAME" \
+            --query 'AutoScalingGroups[0].LaunchTemplate.Version' \
+            --output text \
+            --region "$AWS_REGION")"
+          if [ "$DEPLOYED_VERSION" != "$NEW_VERSION" ]; then
+            echo "::error::ASG is not using the expected Launch Template version."
+            exit 1
+          fi
+
+          {
+            echo "### Dev ASG refresh"
+            echo ""
+            echo "- AMI ID: \`$AMI_ID\`"
+            echo "- Auto Scaling Group: \`$DEV_AUTO_SCALING_GROUP_NAME\`"
+            echo "- Launch Template version: \`$NEW_VERSION\`"
+            echo "- Instance Refresh ID: \`$REFRESH_ID\`"
+          } >> "$GITHUB_STEP_SUMMARY"

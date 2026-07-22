@@ -1,0 +1,124 @@
+name: Backend Check
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PostgreSQL migration and pytest
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ${{ secrets.DB_NAME }}
+          POSTGRES_USER: ${{ secrets.DB_USERNAME }}
+          POSTGRES_PASSWORD: ${{ secrets.DB_PWD }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Build database URLs
+        env:
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PWD: ${{ secrets.DB_PWD }}
+        run: |
+          set -euo pipefail
+          python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from urllib.parse import quote
+
+          db_name = quote(os.environ["DB_NAME"], safe="")
+          db_user = quote(os.environ["DB_USERNAME"], safe="")
+          db_password = quote(os.environ["DB_PWD"], safe="")
+          print(f"DATABASE_URL=postgresql+asyncpg://{db_user}:{db_password}@localhost:5432/{db_name}")
+          print(f"PG_DSN=postgresql://{db_user}:{db_password}@localhost:5432/{db_name}")
+          PY
+
+      - name: Install PostgreSQL client
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+
+      - name: Verify PostgreSQL
+        run: |
+          set -euo pipefail
+          psql "$PG_DSN" -c "select 1"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run migrations
+        run: |
+          set -euo pipefail
+          scripts/migrate.sh
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          python -m pytest -q
+
+  packer-syntax:
+    name: Packer syntax
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: "1.14.2"
+
+      - name: Create validation artifact
+        run: |
+          set -euo pipefail
+          mkdir -p packaging/empty
+          tar -czf packaging/personal-lora-backend-test.tar.gz -C packaging/empty .
+
+      - name: Check Packer format
+        run: |
+          set -euo pipefail
+          packer fmt -check -diff ./packer
+
+      - name: Initialize Packer
+        run: |
+          set -euo pipefail
+          packer init ./packer
+
+      - name: Validate Packer
+        run: |
+          set -euo pipefail
+          packer validate \
+            -var "aws_region=us-east-1" \
+            -var "app_archive=${{ github.workspace }}/packaging/personal-lora-backend-test.tar.gz" \
+            -var "git_commit_sha=validation" \
+            -var "github_run_id=validation" \
+            ./packer

@@ -49,33 +49,19 @@ scripts/migrate.sh
 - 不要在 migration 文件里写真实密钥、真实生产连接串或用户数据。
 - 生产部署只执行 `upgrade`，不要在自动化部署里执行 `downgrade`。
 
-## GitHub Actions 到 EC2
+## GitHub Actions 与云数据库迁移
 
-已新增 `.github/workflows/deploy.yml`。触发条件：
-
-- push 到 `main`
-- 手动 `workflow_dispatch`
-
-需要在 GitHub repository secrets 配置：
+旧的单机 SSH 部署已经被无秘密 AMI + Launch Template + ASG Instance Refresh 取代。最终架构记录在：
 
 ```text
-EC2_HOST
-EC2_USER
-EC2_SSH_PRIVATE_KEY
-EC2_APP_DIR
-EC2_SYSTEMD_SERVICE
+routeMap/AMI_ASG_DEPLOYMENT.md
 ```
 
-EC2 上的 `$EC2_APP_DIR/.env` 需要包含生产或 cloud database 的 `DATABASE_URL`。GitHub Actions 不直接保存数据库 URL，避免把生产数据库凭据分散到 CI 系统里。
+PR workflow 仍然会对一次性 PostgreSQL 执行 `scripts/migrate.sh`，用于证明 migration 能从空数据库升级成功。
 
-部署顺序：
+真实 dev/cloud 数据库迁移必须作为发布操作只执行一次，不能让 ASG 中的每台 replacement EC2 并发执行 `alembic upgrade head`。独立 Terraform/user-data 实现需要提供专用 migration runner 或等价的 single-execution 机制。该执行机制接入前，当前 AMI workflow 不会猜测数据库网络或凭据来源。
 
-1. SSH 到 EC2。
-2. 在 `$EC2_APP_DIR` 拉取当前分支最新代码。
-3. 激活 `appDev` Conda 环境；如果 EC2 没有 Conda，则退回 `.venv`。
-4. 安装当前项目依赖。
-5. 执行 `scripts/migrate.sh`。
-6. 如果配置了 `EC2_SYSTEMD_SERVICE`，重启 systemd 服务。
+滚动更新期间新旧应用会同时运行，因此 schema migration 必须保持向后兼容。删除列、重命名等破坏性变化应拆分到后续发布。
 
 ## 当前状态
 
