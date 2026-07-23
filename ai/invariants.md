@@ -19,6 +19,13 @@ If a change would violate one of these, stop and ask instead of finding a workar
   and regenerable from that data.
 - Any retraining, cleanup, or migration code must never delete or overwrite
   raw paired datasets — only read from them to produce a new adapter.
+- User-uploaded source documents and their database metadata are different assets:
+  the S3 source objects are temporary training inputs and must be deleted after a
+  training job reaches `succeeded`, `failed`, or `canceled`, while their database
+  metadata rows remain for history and explicit re-upload/retry workflows.
+- Deleting temporary S3 source objects must never delete the derived paired dataset.
+  A retry after terminal cleanup uploads new source objects and reuses the existing
+  failed LoRA version/job instead of relying on deleted source content.
 - Base-model upgrades invalidating old adapters is expected behavior, not a
   bug. Do not add compatibility shims to keep old adapters working across
   base-model versions.

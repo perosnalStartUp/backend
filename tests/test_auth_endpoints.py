@@ -30,7 +30,7 @@ class FakeAuthService:
     async def get_authenticated_user(self, *, token: str) -> Profile:
         return Profile(id=uuid4(), email="user@example.com")
 
-    def logout(self, *, token: str) -> None:
+    async def logout(self, *, token: str) -> None:
         self.logout_called_with = token
 
 

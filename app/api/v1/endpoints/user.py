@@ -108,7 +108,7 @@ async def logout_handler(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     await auth_service.get_authenticated_user(token=token)
-    auth_service.logout(token=token)
+    await auth_service.logout(token=token)
     clear_session_cookie(response, settings)
     return LogoutResponse(ok=True)
 

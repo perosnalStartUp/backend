@@ -8,11 +8,14 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     Text,
     UniqueConstraint,
+    text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -54,6 +57,26 @@ class Profile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     plan: Mapped[str] = mapped_column(Text, default="free", nullable=False)
 
 
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("user_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 class Model(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "models"
     __table_args__ = (
@@ -136,12 +159,19 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         index=True,
     )
+    based_on_lora_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("loras.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     base_model_name: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     lora_name: Mapped[str] = mapped_column(Text, nullable=False)
     display_version: Mapped[str] = mapped_column(Text, nullable=False)
     lora_status: Mapped[str] = mapped_column(Text, default="created", nullable=False, index=True)
     description: Mapped[str | None] = mapped_column(Text)
+    constraints: Mapped[str | None] = mapped_column(Text)
+    remarks: Mapped[str | None] = mapped_column(Text)
     save_path: Mapped[str | None] = mapped_column(Text)
 
 
@@ -180,6 +210,13 @@ class SourceFile(Base, UUIDPrimaryKeyMixin):
             "file_status IN ('uploaded', 'deleted', 'error')",
             name="source_files_status_valid",
         ),
+        Index(
+            "uq_source_files_active_content",
+            "file_list_id",
+            "content_sha256",
+            unique=True,
+            postgresql_where=text("file_status = 'uploaded'"),
+        ),
     )
 
     file_list_id: Mapped[UUID] = mapped_column(
@@ -192,6 +229,7 @@ class SourceFile(Base, UUIDPrimaryKeyMixin):
     file_path_local: Mapped[str | None] = mapped_column(Text)
     file_path_server: Mapped[str | None] = mapped_column(Text)
     file_size: Mapped[int | None] = mapped_column(BigInteger)
+    content_sha256: Mapped[str | None] = mapped_column(Text)
     file_status: Mapped[str] = mapped_column(Text, default="uploaded", nullable=False)
     upload_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -311,6 +349,26 @@ class TrainingJob(Base, UUIDPrimaryKeyMixin):
     checkpoint_prefix: Mapped[str | None] = mapped_column(Text)
     metrics_path: Mapped[str | None] = mapped_column(Text)
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TrainingOutbox(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "training_outbox"
+
+    job_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("training_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    message_body: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 
 
 class Workspace(Base, UUIDPrimaryKeyMixin, TimestampMixin):

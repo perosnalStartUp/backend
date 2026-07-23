@@ -35,6 +35,14 @@ class ChatRepository:
         )
         return result.scalar_one_or_none()
 
+    async def lock_by_id_for_user(self, *, chat_id: UUID, user_id: UUID) -> Chat | None:
+        result = await self.session.execute(
+            select(Chat)
+            .where(Chat.id == chat_id, Chat.user_id == user_id)
+            .with_for_update(),
+        )
+        return result.scalar_one_or_none()
+
     async def create(
         self,
         *,

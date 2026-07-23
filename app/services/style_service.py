@@ -10,7 +10,7 @@ from starlette import status
 from app.core.errors import AppError
 from app.db.models.core import Lora, Model, SourceFile, TrainingJob, VoiceLoraSet
 from app.repositories.styles import StyleRepository, StyleSummaryRow
-from app.schemas.style import CreateStyleRequest, CreateStyleVersionRequest, SourceMetadata
+from app.schemas.style import CreateStyleRequest, CreateStyleVersionRequest
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,8 @@ class StyleService:
         short_description = (
             initial.shortDescription if initial is not None else payload.shortDescription
         )
-        sources = initial.sourcesMetadata if initial is not None else payload.sourcesMetadata
+        constraints = initial.constraints if initial is not None else payload.constraints
+        remarks = initial.remarks if initial is not None else payload.remarks
         normalized_name = self._require_nonblank(payload.name, field_name="name")
         base_model = await self._get_active_model(base_model_id)
 
@@ -70,8 +71,10 @@ class StyleService:
                     version_number=version_number,
                 ),
                 short_description=self._normalize_optional_text(short_description),
+                based_on_lora_id=None,
+                constraints=self._normalize_optional_text(constraints),
+                remarks=self._normalize_optional_text(remarks),
             )
-            source_rows = await self._create_source_rows(lora_id=lora.id, sources=sources)
             await self.db.commit()
         except IntegrityError as exc:
             await self.db.rollback()
@@ -82,7 +85,7 @@ class StyleService:
             ) from exc
         return CreatedStyle(
             style=style,
-            version=StyleVersionDetails(lora=lora, sources=source_rows, training_job=None),
+            version=StyleVersionDetails(lora=lora, sources=[], training_job=None),
         )
 
     async def list_versions(
@@ -134,10 +137,9 @@ class StyleService:
                     version_number=version_number,
                 ),
                 short_description=self._normalize_optional_text(payload.shortDescription),
-            )
-            sources = await self._create_source_rows(
-                lora_id=lora.id,
-                sources=payload.sourcesMetadata,
+                based_on_lora_id=payload.basedOnVersionId,
+                constraints=self._normalize_optional_text(payload.constraints),
+                remarks=self._normalize_optional_text(payload.remarks),
             )
             await self.db.commit()
         except IntegrityError as exc:
@@ -147,7 +149,7 @@ class StyleService:
                 "Style version could not be created.",
                 status_code=status.HTTP_409_CONFLICT,
             ) from exc
-        return StyleVersionDetails(lora=lora, sources=sources, training_job=None)
+        return StyleVersionDetails(lora=lora, sources=[], training_job=None)
 
     async def activate_version(
         self,
@@ -254,20 +256,6 @@ class StyleService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return lora
-
-    async def _create_source_rows(
-        self,
-        *,
-        lora_id: UUID,
-        sources: list[SourceMetadata],
-    ) -> list[SourceFile]:
-        normalized_sources = [
-            (self._require_nonblank(source.filename, field_name="filename"), source.sizeBytes)
-            for source in sources
-        ]
-        if not normalized_sources:
-            return []
-        return await self.styles.create_sources(lora_id=lora_id, sources=normalized_sources)
 
     @staticmethod
     def _normalize_display_version(value: str | None, *, version_number: int) -> str:

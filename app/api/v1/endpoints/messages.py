@@ -38,7 +38,7 @@ async def list_messages(
     after_sequence: Annotated[int | None, Query(alias="afterSequence", ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> MessageListResponse:
-    # Chat messages are the page history; afterSequence supports lightweight polling.
+    """Read persisted chat history; ``afterSequence`` supports incremental polling."""
     messages = await workspace_service.list_messages(
         user_id=current_user.id,
         chat_id=chat_id,
@@ -59,7 +59,11 @@ async def generate_chat_response(
     current_user: Annotated[Profile, Depends(get_current_user)],
     workspace_service: Annotated[WorkspaceService, Depends(get_workspace_service)],
 ) -> MessageResponse:
-    # TODO(generate): this route will send one chat turn to vLLM and store both messages.
+    """Generate one assistant message through the chat's configured LoRA and vLLM.
+
+    ``WorkspaceService`` loads PostgreSQL context, calls vLLM, and commits the
+    user/assistant message pair only after inference succeeds.
+    """
     message = await workspace_service.generate_chat_response(
         user_id=current_user.id,
         chat_id=chat_id,

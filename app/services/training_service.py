@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -9,6 +10,7 @@ from starlette import status
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.source_limits import MAX_TRAINING_SOURCE_BYTES, MIN_TRAINING_SOURCE_FILES
 from app.db.models.core import TrainingJob
 from app.repositories.training import TrainingRepository
 from app.schemas.style import SubmitTrainingJobRequest, TrainingStatusCallbackRequest
@@ -32,6 +34,22 @@ class AcceptedTrainingStatus:
 
 
 class TrainingService:
+    """Coordinate training through PostgreSQL, AWS SQS, and AWS S3.
+
+    Submission validates retained source metadata, creates or requeues one job,
+    commits an outbox message, and publishes it to the configured SQS queue.
+    GPU/ASG workers read the source object keys from that message and report
+    state through the internal status callback; this API process never trains a
+    model or starts an EC2 instance directly.
+
+    Current integration seams:
+
+    * cancellation is DB-cooperative until the worker control contract is added;
+    * automatic outbox draining is not scheduled, so a failed publish is retried
+      when the client resubmits the same training API;
+    * the worker must upload the adapter and return ``adapterS3Uri`` on success.
+    """
+
     def __init__(
         self,
         db: AsyncSession,
@@ -53,6 +71,7 @@ class TrainingService:
         version_id: UUID,
         payload: SubmitTrainingJobRequest,
     ) -> SubmittedTrainingJob:
+        """Create/requeue a job, commit its outbox contract, and send it to SQS."""
         row = await self.training.get_owned_version(
             user_id=user_id,
             style_id=style_id,
@@ -71,6 +90,8 @@ class TrainingService:
             "running",
             "succeeded",
         }:
+            if existing_job.status == "queued":
+                await self._dispatch_training_outbox(job_id=existing_job.id)
             return SubmittedTrainingJob(
                 job=existing_job,
                 dataset_s3_uri=self._require_job_uri(
@@ -96,13 +117,36 @@ class TrainingService:
             )
 
         source_files = await self.training.list_source_files_for_lora(lora_id=lora.id)
-        if not source_files:
+        if len(source_files) < MIN_TRAINING_SOURCE_FILES:
             raise AppError(
                 "SOURCE_FILES_REQUIRED",
-                "Training requires completed source uploads.",
+                "Training requires at least 3 uploaded source files.",
+                status_code=status.HTTP_409_CONFLICT,
+                details={"minimumFiles": MIN_TRAINING_SOURCE_FILES},
+            )
+        total_source_bytes = sum(source_file.file_size or 0 for source_file in source_files)
+        if total_source_bytes > MAX_TRAINING_SOURCE_BYTES:
+            raise AppError(
+                "SOURCE_DATASET_TOO_LARGE",
+                "Training source files must total 100 MB or less.",
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                details={"maxBytes": MAX_TRAINING_SOURCE_BYTES},
+            )
+        source_object_keys = [
+            self._require_source_object_key(source_file.file_path_server)
+            for source_file in source_files
+        ]
+        dataset_ids = {
+            self._dataset_id_from_object_key(object_key)
+            for object_key in source_object_keys
+        }
+        if len(dataset_ids) != 1:
+            raise AppError(
+                "SOURCE_UPLOAD_DATASET_MISMATCH",
+                "Training source files must belong to the same dataset.",
                 status_code=status.HTTP_409_CONFLICT,
             )
-        dataset_id = self._dataset_id_from_object_key(source_files[0].file_path_server)
+        dataset_id = dataset_ids.pop()
         batch_id = payload.sourceUploadBatchId
         if batch_id is not None and str(batch_id) != dataset_id:
             raise AppError(
@@ -146,7 +190,7 @@ class TrainingService:
             job.dataset_s3_uri = dataset_s3_uri
             job.adapter_s3_uri = adapter_prefix
 
-        self._send_training_message(
+        message_body = self._training_message_body(
             job_id=job_id,
             user_id=user_id,
             lora_id=lora.id,
@@ -155,8 +199,11 @@ class TrainingService:
             adapter_output_prefix=adapter_prefix,
             training_log_prefix=training_log_prefix,
             checkpoint_prefix=checkpoint_prefix,
+            source_object_keys=source_object_keys,
         )
+        await self.training.upsert_outbox(job_id=job_id, message_body=message_body)
         await self.db.commit()
+        await self._dispatch_training_outbox(job_id=job_id)
         return SubmittedTrainingJob(
             job=job,
             dataset_s3_uri=dataset_s3_uri,
@@ -170,6 +217,7 @@ class TrainingService:
         callback_token: str | None,
         payload: TrainingStatusCallbackRequest,
     ) -> AcceptedTrainingStatus:
+        """Apply a token-authenticated worker status and terminal S3 cleanup."""
         self._verify_callback_token(callback_token)
         self._validate_callback_payload(payload)
         row = await self.training.get_training_job(job_id=job_id)
@@ -180,8 +228,17 @@ class TrainingService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         job, lora = row
+        now = datetime.now(UTC)
         if job.status in TERMINAL_JOB_STATUSES:
             if job.status == payload.status:
+                # A cooperative cancel request marks the DB job canceled before
+                # the worker acknowledges it. The matching worker callback is
+                # still responsible for terminal source-object cleanup.
+                await self._cleanup_training_source_objects(
+                    lora_id=lora.id,
+                    deleted_at=now,
+                )
+                await self.db.commit()
                 return AcceptedTrainingStatus(job_id=job.id, status=job.status, accepted=True)
             raise AppError(
                 "TRAINING_JOB_ALREADY_FINISHED",
@@ -189,7 +246,6 @@ class TrainingService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-        now = datetime.now(UTC)
         if payload.status == "running":
             await self.training.apply_running_status(
                 job_id=job.id,
@@ -221,6 +277,9 @@ class TrainingService:
         lora_id: UUID,
         deleted_at: datetime,
     ) -> None:
+        # Original source documents are temporary training inputs.  Delete their
+        # S3 bytes at any terminal state, but retain DB rows marked ``deleted``;
+        # processed datasets and adapter artifacts use separate durable prefixes.
         object_keys = await self.training.list_uploaded_source_object_keys_for_lora(
             lora_id=lora_id,
         )
@@ -233,15 +292,15 @@ class TrainingService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         for object_key in object_keys:
-            self.storage.delete_object(object_key=object_key)
+            await asyncio.to_thread(self.storage.delete_object, object_key=object_key)
         await self.training.mark_source_objects_deleted(
             lora_id=lora_id,
             object_keys=object_keys,
             deleted_at=deleted_at,
         )
 
-    def _send_training_message(
-        self,
+    @staticmethod
+    def _training_message_body(
         *,
         job_id: UUID,
         user_id: UUID,
@@ -251,7 +310,30 @@ class TrainingService:
         adapter_output_prefix: str,
         training_log_prefix: str,
         checkpoint_prefix: str,
-    ) -> None:
+        source_object_keys: list[str],
+    ) -> dict[str, object]:
+        return {
+            "jobId": str(job_id),
+            "userId": str(user_id),
+            "loraId": str(lora_id),
+            "modelId": str(model_id),
+            "datasetS3Uri": dataset_s3_uri,
+            "adapterOutputPrefix": adapter_output_prefix,
+            "trainingLogPrefix": training_log_prefix,
+            "checkpointPrefix": checkpoint_prefix,
+            "sourceObjectKeys": source_object_keys,
+            "callbackPath": f"/api/v1/internal/training-jobs/{job_id}/status",
+        }
+
+    async def _dispatch_training_outbox(self, *, job_id: UUID) -> None:
+        # The committed outbox prevents a lost job if SQS is temporarily down.
+        # A future scheduler may scan unpublished rows; today, resubmission of the
+        # same queued job calls this method and retries the publish idempotently.
+        outbox = await self.training.get_outbox_for_job(job_id=job_id)
+        if outbox is None:
+            return
+        if outbox.published_at is not None:
+            return
         if self.queue is None:
             raise AppError(
                 "TRAINING_QUEUE_NOT_CONFIGURED",
@@ -264,19 +346,24 @@ class TrainingService:
                 "Training SQS queue URL is not configured.",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        self.queue.send_message(
-            body={
-                "jobId": str(job_id),
-                "userId": str(user_id),
-                "loraId": str(lora_id),
-                "modelId": str(model_id),
-                "datasetS3Uri": dataset_s3_uri,
-                "adapterOutputPrefix": adapter_output_prefix,
-                "trainingLogPrefix": training_log_prefix,
-                "checkpointPrefix": checkpoint_prefix,
-                "callbackPath": f"/api/v1/internal/training-jobs/{job_id}/status",
-            },
+        try:
+            await asyncio.to_thread(self.queue.send_message, body=outbox.message_body)
+        except Exception as exc:
+            await self.training.mark_outbox_failed(
+                outbox_id=outbox.id,
+                error=str(exc)[:1000],
+            )
+            await self.db.commit()
+            raise AppError(
+                "TRAINING_QUEUE_SEND_FAILED",
+                "Training job was saved but could not be sent to the queue. Retry submission.",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
+        await self.training.mark_outbox_published(
+            outbox_id=outbox.id,
+            published_at=datetime.now(UTC),
         )
+        await self.db.commit()
 
     def _verify_callback_token(self, callback_token: str | None) -> None:
         expected = self.settings.training_callback_token
@@ -329,13 +416,17 @@ class TrainingService:
         return value
 
     @staticmethod
-    def _dataset_id_from_object_key(object_key: str | None) -> str:
+    def _require_source_object_key(object_key: str | None) -> str:
         if object_key is None:
             raise AppError(
                 "SOURCE_UPLOAD_OBJECT_KEY_MISSING",
                 "Completed source metadata does not include an S3 object key.",
                 status_code=status.HTTP_409_CONFLICT,
             )
+        return object_key
+
+    @staticmethod
+    def _dataset_id_from_object_key(object_key: str) -> str:
         parts = object_key.split("/")
         if len(parts) < 4 or parts[0] != "datasets" or parts[3] != "source":
             raise AppError(

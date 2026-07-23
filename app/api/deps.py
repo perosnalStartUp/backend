@@ -1,3 +1,10 @@
+"""FastAPI dependency wiring for database and external resource clients.
+
+Each request receives one SQLAlchemy ``AsyncSession``.  AWS and vLLM clients
+read their endpoint/credential configuration from ``Settings``; credentials
+stay in the backend process and are never returned by an API.
+"""
+
 from __future__ import annotations
 
 from typing import Annotated
@@ -16,6 +23,7 @@ from app.services.aws_clients import Boto3S3StorageClient, Boto3SqsTrainingQueue
 from app.services.source_upload_service import SourceUploadService
 from app.services.style_service import StyleService
 from app.services.training_service import TrainingService
+from app.services.vllm_client import HttpVllmClient
 from app.services.workspace_service import WorkspaceService
 
 
@@ -23,24 +31,29 @@ def get_auth_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AuthService:
+    """Build authentication over PostgreSQL user and hashed-session records."""
     return AuthService(db, settings)
 
 
 def get_workspace_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> WorkspaceService:
-    return WorkspaceService(db)
+    """Build workspace CRUD plus the HTTP adapter for the configured vLLM host."""
+    return WorkspaceService(db, settings, HttpVllmClient(settings))
 
 
 def get_account_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AccountService:
+    """Build account/profile operations backed only by PostgreSQL."""
     return AccountService(db)
 
 
 def get_style_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StyleService:
+    """Build style/version metadata operations backed only by PostgreSQL."""
     return StyleService(db)
 
 
@@ -48,6 +61,7 @@ def get_source_upload_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> SourceUploadService:
+    """Build backend-owned multipart-to-S3 upload handling plus DB metadata."""
     return SourceUploadService(db, settings, Boto3S3StorageClient(settings))
 
 
@@ -55,6 +69,7 @@ def get_training_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TrainingService:
+    """Build training orchestration over PostgreSQL, SQS, and S3 cleanup."""
     return TrainingService(
         db,
         settings,
@@ -68,6 +83,7 @@ async def get_current_user(
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Profile:
+    """Resolve the opaque session cookie through the shared PostgreSQL session table."""
     session_token = request.cookies.get(settings.session_cookie_name)
     if session_token is None:
         raise AppError(

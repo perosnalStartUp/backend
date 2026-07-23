@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import NoReturn
 
 from sqlalchemy.exc import IntegrityError
@@ -13,9 +13,10 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import (
     SessionRecord,
+    generate_session_token,
     hash_password,
+    hash_session_token,
     normalize_email,
-    session_store,
     verify_password,
 )
 from app.db.models.core import Profile
@@ -39,6 +40,17 @@ class AuthResult:
 
 
 class AuthService:
+    """Authenticate local email/password users with PostgreSQL-backed sessions.
+
+    Password hashes and SHA-256 session-token hashes are stored in PostgreSQL;
+    only the opaque token is returned for the HTTP-only cookie.  This works
+    across API instances sharing the database.
+
+    Password reset and WeChat OAuth are not stubbed here.  Add dedicated start,
+    callback, and completion endpoints once their email/redirect/session
+    contracts are defined, then reuse this service's session creation path.
+    """
+
     def __init__(self, db: AsyncSession, settings: Settings) -> None:
         self.db = db
         self.settings = settings
@@ -61,6 +73,7 @@ class AuthService:
                 email=normalized_email,
                 password_hash=hash_password(password),
             )
+            session = await self._create_session(user, remember=False)
             await self.db.commit()
         except IntegrityError as exc:
             await self.db.rollback()
@@ -70,7 +83,7 @@ class AuthService:
                 status_code=status.HTTP_409_CONFLICT,
             ) from exc
 
-        return AuthResult(user=user, session=self._create_session(user, remember=False))
+        return AuthResult(user=user, session=session)
 
     async def login(self, *, email: str, password: str, remember: bool) -> AuthResult:
         normalized_email = normalize_email(email)
@@ -82,16 +95,30 @@ class AuthService:
             self._raise_invalid_credentials()
         if not verify_password(password, password_hash):
             self._raise_invalid_credentials()
-        return AuthResult(user=user, session=self._create_session(user, remember=remember))
+        session = await self._create_session(user, remember=remember)
+        await self.db.commit()
+        return AuthResult(user=user, session=session)
 
-    def logout(self, *, token: str) -> None:
-        session_store.revoke(token)
+    async def logout(self, *, token: str) -> None:
+        await self.users.revoke_session(token_hash=hash_session_token(token))
+        await self.db.commit()
 
-    def get_session(self, *, token: str) -> SessionRecord | None:
-        return session_store.get(token)
+    async def get_session(self, *, token: str) -> SessionRecord | None:
+        stored = await self.users.get_session(token_hash=hash_session_token(token))
+        if stored is None:
+            return None
+        if stored.expires_at <= datetime.now(UTC):
+            await self.users.revoke_session(token_hash=stored.token_hash)
+            await self.db.commit()
+            return None
+        return SessionRecord(
+            user_id=stored.user_id,
+            expires_at=stored.expires_at,
+            created_at=stored.created_at,
+        )
 
     async def get_authenticated_user(self, *, token: str) -> Profile:
-        record = self.get_session(token=token)
+        record = await self.get_session(token=token)
         if record is None:
             raise AppError(
                 "UNAUTHORIZED",
@@ -100,7 +127,8 @@ class AuthService:
             )
         user = await self.users.get_by_id(record.user_id)
         if user is None:
-            session_store.revoke(token)
+            await self.users.revoke_session(token_hash=hash_session_token(token))
+            await self.db.commit()
             raise AppError(
                 "UNAUTHORIZED",
                 "Authentication required.",
@@ -108,11 +136,20 @@ class AuthService:
             )
         return user
 
-    def _create_session(self, user: Profile, *, remember: bool) -> AuthSession:
+    async def _create_session(self, user: Profile, *, remember: bool) -> AuthSession:
         max_age_seconds = self._session_max_age_seconds(remember=remember)
-        token, record = session_store.create(
+        token = generate_session_token()
+        now = datetime.now(UTC)
+        record = SessionRecord(
             user_id=user.id,
-            ttl=timedelta(seconds=max_age_seconds),
+            expires_at=now + timedelta(seconds=max_age_seconds),
+            created_at=now,
+        )
+        await self.users.create_session(
+            token_hash=hash_session_token(token),
+            user_id=user.id,
+            expires_at=record.expires_at,
+            created_at=record.created_at,
         )
         return AuthSession(token=token, max_age_seconds=max_age_seconds, record=record)
 

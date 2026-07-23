@@ -122,16 +122,22 @@ class StyleRepository:
         version_number: int,
         display_version: str,
         short_description: str | None,
+        based_on_lora_id: UUID | None,
+        constraints: str | None,
+        remarks: str | None,
     ) -> Lora:
         lora = Lora(
             set_id=style_id,
             base_model_id=base_model.id,
+            based_on_lora_id=based_on_lora_id,
             base_model_name=base_model.model_name,
             version=version_number,
             lora_name=display_version,
             display_version=display_version,
             lora_status="created",
             description=short_description,
+            constraints=constraints,
+            remarks=remarks,
         )
         self.session.add(lora)
         await self.session.flush()

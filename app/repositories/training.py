@@ -12,6 +12,7 @@ from app.db.models.core import (
     SourceFileList,
     SourceUploadFile,
     TrainingJob,
+    TrainingOutbox,
     VoiceLoraSet,
 )
 
@@ -45,9 +46,58 @@ class TrainingRepository:
 
     async def get_training_job_for_lora(self, *, lora_id: UUID) -> TrainingJob | None:
         result = await self.session.execute(
-            select(TrainingJob).where(TrainingJob.lora_id == lora_id),
+            select(TrainingJob).where(TrainingJob.lora_id == lora_id).with_for_update(),
         )
         return result.scalar_one_or_none()
+
+    async def get_outbox_for_job(self, *, job_id: UUID) -> TrainingOutbox | None:
+        result = await self.session.execute(
+            select(TrainingOutbox).where(TrainingOutbox.job_id == job_id),
+        )
+        return result.scalar_one_or_none()
+
+    async def upsert_outbox(
+        self,
+        *,
+        job_id: UUID,
+        message_body: dict[str, object],
+    ) -> TrainingOutbox:
+        outbox = await self.get_outbox_for_job(job_id=job_id)
+        if outbox is None:
+            outbox = TrainingOutbox(job_id=job_id, message_body=message_body)
+            self.session.add(outbox)
+        else:
+            outbox.message_body = message_body
+            outbox.published_at = None
+            outbox.last_error = None
+        await self.session.flush()
+        return outbox
+
+    async def mark_outbox_published(
+        self,
+        *,
+        outbox_id: UUID,
+        published_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(TrainingOutbox)
+            .where(TrainingOutbox.id == outbox_id)
+            .values(
+                published_at=published_at,
+                attempt_count=TrainingOutbox.attempt_count + 1,
+                last_error=None,
+            ),
+        )
+
+    async def mark_outbox_failed(self, *, outbox_id: UUID, error: str) -> None:
+        await self.session.execute(
+            update(TrainingOutbox)
+            .where(TrainingOutbox.id == outbox_id)
+            .values(
+                attempt_count=TrainingOutbox.attempt_count + 1,
+                last_error=error,
+            ),
+        )
 
     async def get_training_job(self, *, job_id: UUID) -> tuple[TrainingJob, Lora] | None:
         result = await self.session.execute(

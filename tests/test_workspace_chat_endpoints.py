@@ -5,10 +5,8 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
-from starlette import status
 
 from app.api.deps import get_current_user, get_workspace_service
-from app.core.errors import AppError
 from app.db.models.core import Chat, Message, Profile, Workspace
 from app.main import app
 
@@ -109,10 +107,11 @@ class FakeWorkspaceService:
             "chat_id": chat_id,
             "content": content,
         }
-        raise AppError(
-            "GENERATION_NOT_IMPLEMENTED",
-            "Chat generation is reserved but not implemented yet.",
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        return make_message(
+            message_id=3,
+            sequence_number=3,
+            role="assistant",
+            content="A warm launch email.",
         )
 
 
@@ -317,7 +316,7 @@ def test_list_messages_rejects_invalid_polling_params() -> None:
     assert fake_service.list_messages_payload is None
 
 
-def test_generate_route_is_reserved_for_vllm_flow() -> None:
+def test_generate_route_returns_vllm_message() -> None:
     fake_service = FakeWorkspaceService()
     override_dependencies(fake_service)
     client = TestClient(app)
@@ -328,8 +327,8 @@ def test_generate_route_is_reserved_for_vllm_flow() -> None:
     )
 
     clear_overrides()
-    assert response.status_code == 501
-    assert response.json()["error"]["code"] == "GENERATION_NOT_IMPLEMENTED"
+    assert response.status_code == 200
+    assert response.json()["data"]["content"] == "A warm launch email."
     assert fake_service.generate_payload == {
         "user_id": USER_ID,
         "chat_id": CHAT_ID,

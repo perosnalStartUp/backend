@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import re
 import shlex
 import subprocess
@@ -18,12 +20,13 @@ from starlette import status
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.source_limits import MAX_SOURCE_FILE_BYTES, MAX_TRAINING_SOURCE_BYTES
 from app.db.models.core import SourceFile, SourceFileList
 from app.repositories.source_uploads import SourceUploadRepository
-from app.schemas.source_upload import SourcePresignFileRequest, SourceUploadCompleteRequest
+from app.schemas.source_upload import SourceUploadCompleteRequest
 from app.services.aws_clients import ObjectStorageClient
 
-ALLOWED_SOURCE_EXTENSIONS = {".doc", ".docx", ".md"}
+ALLOWED_SOURCE_EXTENSIONS = {".doc", ".docx", ".md", ".txt"}
 SAFE_FILENAME_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 WORD_NAMESPACE = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -32,20 +35,6 @@ WORD_NAMESPACE = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}
 class SourceFileListDetails:
     file_list: SourceFileList
     files: list[SourceFile]
-
-
-@dataclass(frozen=True)
-class PresignedSourceFile:
-    source_id: UUID
-    object_key: str
-    upload_url: str
-    headers: dict[str, str]
-
-
-@dataclass(frozen=True)
-class SourcePresignDetails:
-    dataset_id: UUID
-    files: list[PresignedSourceFile]
 
 
 @dataclass(frozen=True)
@@ -66,6 +55,18 @@ class SourceUploadCompletionDetails:
 
 
 class SourceUploadService:
+    """Normalize browser uploads, store source objects in S3, and retain DB metadata.
+
+    Required resources are an ``AsyncSession``, an S3 bucket/credentials from
+    ``Settings``, and an ``ObjectStorageClient``.  The active upload path owns
+    the S3 ``PutObject`` call; it is not a presigned browser-upload workflow.
+
+    ``.txt``/``.md`` are normalized as UTF-8 and ``.docx`` is parsed locally.
+    Legacy ``.doc`` support is an integration seam: configure
+    ``SOURCE_DOC_CONVERTER_COMMAND`` with ``{input}`` and ``{output}``
+    placeholders for an installed converter.  No converter is bundled.
+    """
+
     def __init__(
         self,
         db: AsyncSession,
@@ -77,69 +78,13 @@ class SourceUploadService:
         self.storage = storage
         self.sources = SourceUploadRepository(db)
 
-    async def presign_source_files(
-        self,
-        *,
-        user_id: UUID,
-        payload: SourcePresignFileRequest | list[SourcePresignFileRequest],
-    ) -> SourcePresignDetails:
-        files = [payload] if isinstance(payload, SourcePresignFileRequest) else payload
-        if not files:
-            raise AppError(
-                "SOURCE_FILES_REQUIRED",
-                "At least one source file is required.",
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            )
-        storage = self._require_storage()
-        bucket = self._require_bucket()
-        dataset_id = uuid4()
-        dataset_s3_uri = self._dataset_s3_uri(bucket=bucket, user_id=user_id, dataset_id=dataset_id)
-        await self.sources.create_upload_batch(
-            batch_id=dataset_id,
-            user_id=user_id,
-            dataset_s3_uri=dataset_s3_uri,
-        )
-        presigned_files: list[PresignedSourceFile] = []
-        for file in files:
-            filename = self._validate_filename(file.filename)
-            source_id = uuid4()
-            object_key = (
-                f"datasets/{user_id}/{dataset_id}/source/{source_id}/{filename}"
-            )
-            await self.sources.create_upload_file(
-                source_id=source_id,
-                batch_id=dataset_id,
-                filename=filename,
-                object_key=object_key,
-                size_bytes=file.sizeBytes,
-                content_type=self._normalize_optional_text(file.contentType),
-                sha256=self._normalize_optional_text(file.sha256),
-            )
-            upload_url = storage.generate_presigned_upload_url(
-                object_key=object_key,
-                content_type=self._normalize_optional_text(file.contentType),
-                expires_in_seconds=3600,
-            )
-            headers: dict[str, str] = {}
-            if file.contentType:
-                headers["Content-Type"] = file.contentType
-            presigned_files.append(
-                PresignedSourceFile(
-                    source_id=source_id,
-                    object_key=object_key,
-                    upload_url=upload_url,
-                    headers=headers,
-                ),
-            )
-        await self.db.commit()
-        return SourcePresignDetails(dataset_id=dataset_id, files=presigned_files)
-
     async def complete_source_upload(
         self,
         *,
         user_id: UUID,
         payload: SourceUploadCompleteRequest,
     ) -> SourceUploadCompletionDetails:
+        """Complete historical presigned rows; not used by the active frontend flow."""
         await self._ensure_owned_lora(user_id=user_id, lora_id=payload.loraId)
         storage = self._require_storage()
         unique_source_ids = list(dict.fromkeys(payload.sourceIds))
@@ -172,7 +117,10 @@ class SourceUploadService:
         uploaded_at = datetime.now(UTC)
         completed_files: list[CompletedSourceUploadFile] = []
         for _batch, upload_file in rows:
-            object_info = storage.get_object_info(object_key=upload_file.object_key)
+            object_info = await asyncio.to_thread(
+                storage.get_object_info,
+                object_key=upload_file.object_key,
+            )
             size_mismatch = (
                 upload_file.file_size is not None
                 and object_info.size_bytes != upload_file.file_size
@@ -189,6 +137,7 @@ class SourceUploadService:
                 server_path=upload_file.object_key,
             ):
                 await self.sources.create_source_file(
+                    source_id=upload_file.id,
                     file_list_id=file_list.id,
                     filename=upload_file.file_name,
                     local_path=None,
@@ -237,24 +186,99 @@ class SourceUploadService:
         upload: UploadFile,
         local_path: str | None,
     ) -> SourceFileListDetails:
+        """Upload one normalized source object and atomically persist its metadata."""
         await self._ensure_owned_lora(user_id=user_id, lora_id=lora_id)
         filename = self._validate_filename(upload.filename)
         normalized_local_path = self._normalize_optional_text(local_path)
+        try:
+            content = await upload.read(MAX_SOURCE_FILE_BYTES + 1)
+        finally:
+            await upload.close()
+        if len(content) > MAX_SOURCE_FILE_BYTES:
+            raise AppError(
+                "SOURCE_FILE_TOO_LARGE",
+                "Each source file must be 5 MB or smaller.",
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                details={"maxBytes": MAX_SOURCE_FILE_BYTES},
+            )
+        stored_filename = self._markdown_filename(filename)
+        markdown_bytes = self._to_markdown_bytes(filename=filename, content=content)
+        if len(markdown_bytes) > MAX_SOURCE_FILE_BYTES:
+            raise AppError(
+                "SOURCE_FILE_TOO_LARGE",
+                "Converted source content must be 5 MB or smaller.",
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                details={"maxBytes": MAX_SOURCE_FILE_BYTES},
+            )
+        content_sha256 = hashlib.sha256(markdown_bytes).hexdigest()
+
+        storage = self._require_storage()
+        self._require_bucket()
+        # Serialize active uploads for one LoRA so concurrent browser requests
+        # cannot bypass content deduplication or the aggregate size limit.
+        await self._ensure_owned_lora(user_id=user_id, lora_id=lora_id, for_update=True)
         file_list = await self.sources.get_or_create_file_list(lora_id=lora_id)
-        stored_filename, server_path, size_bytes = await self._save_upload(
-            lora_id=lora_id,
-            upload=upload,
-            filename=filename,
-        )
-        await self.sources.create_source_file(
+        duplicate = await self.sources.get_uploaded_file_by_hash(
             file_list_id=file_list.id,
-            filename=stored_filename,
-            local_path=normalized_local_path,
-            server_path=server_path,
-            size_bytes=size_bytes,
+            content_sha256=content_sha256,
         )
-        await self.sources.update_file_count(file_list_id=file_list.id)
-        await self.db.commit()
+        if duplicate is not None:
+            await self.db.rollback()
+            details = await self.get_source_metadata(user_id=user_id, lora_id=lora_id)
+            if details is None:
+                raise AppError(
+                    "SOURCE_METADATA_NOT_FOUND",
+                    "Source metadata was not found after duplicate detection.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            return details
+        uploaded_size = await self.sources.uploaded_size_bytes(file_list_id=file_list.id)
+        if uploaded_size + len(markdown_bytes) > MAX_TRAINING_SOURCE_BYTES:
+            await self.db.rollback()
+            raise AppError(
+                "SOURCE_DATASET_TOO_LARGE",
+                "Training source files must total 100 MB or less.",
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                details={"maxBytes": MAX_TRAINING_SOURCE_BYTES},
+            )
+        source_id = uuid4()
+        object_key = (
+            f"datasets/{user_id}/{file_list.id}/source/{source_id}/{stored_filename}"
+        )
+        try:
+            await asyncio.to_thread(
+                storage.put_object,
+                object_key=object_key,
+                content=markdown_bytes,
+                content_type="text/markdown",
+            )
+        except Exception as exc:
+            await self.db.rollback()
+            raise AppError(
+                "SOURCE_UPLOAD_FAILED",
+                "Source file could not be uploaded to AWS S3.",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
+
+        try:
+            await self.sources.create_source_file(
+                source_id=source_id,
+                file_list_id=file_list.id,
+                filename=stored_filename,
+                local_path=normalized_local_path,
+                server_path=object_key,
+                size_bytes=len(markdown_bytes),
+                content_sha256=content_sha256,
+            )
+            await self.sources.update_file_count(file_list_id=file_list.id)
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            try:
+                await asyncio.to_thread(storage.delete_object, object_key=object_key)
+            except Exception:
+                pass
+            raise
         details = await self.get_source_metadata(user_id=user_id, lora_id=lora_id)
         if details is None:
             raise AppError(
@@ -277,8 +301,18 @@ class SourceUploadService:
         files = await self.sources.list_files(file_list_id=file_list.id)
         return SourceFileListDetails(file_list=file_list, files=files)
 
-    async def _ensure_owned_lora(self, *, user_id: UUID, lora_id: UUID) -> None:
-        lora = await self.sources.get_owned_lora(lora_id=lora_id, user_id=user_id)
+    async def _ensure_owned_lora(
+        self,
+        *,
+        user_id: UUID,
+        lora_id: UUID,
+        for_update: bool = False,
+    ) -> None:
+        lora = await self.sources.get_owned_lora(
+            lora_id=lora_id,
+            user_id=user_id,
+            for_update=for_update,
+        )
         if lora is None:
             raise AppError(
                 "LORA_NOT_FOUND",
@@ -286,29 +320,17 @@ class SourceUploadService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-    async def _save_upload(
-        self,
-        *,
-        lora_id: UUID,
-        upload: UploadFile,
-        filename: str,
-    ) -> tuple[str, str, int]:
-        base_dir = Path(self.settings.source_upload_local_dir).expanduser()
-        target_dir = base_dir / str(lora_id)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        content = await upload.read()
-        await upload.close()
-
-        markdown_filename = self._markdown_filename(filename)
-        markdown_bytes = self._to_markdown_bytes(filename=filename, content=content)
-        target_path = target_dir / f"{uuid4().hex}_{markdown_filename}"
-        target_path.write_bytes(markdown_bytes)
-        return markdown_filename, str(target_path), len(markdown_bytes)
-
     def _to_markdown_bytes(self, *, filename: str, content: bytes) -> bytes:
         extension = Path(filename).suffix.lower()
-        if extension == ".md":
-            return content
+        if extension in {".md", ".txt"}:
+            try:
+                return content.decode("utf-8").encode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise AppError(
+                    "SOURCE_TEXT_ENCODING_INVALID",
+                    "Text and Markdown source files must use UTF-8 encoding.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                ) from exc
         if extension == ".docx":
             markdown = self._docx_to_markdown(content)
             return markdown.encode("utf-8")
@@ -316,11 +338,14 @@ class SourceUploadService:
             return self._doc_to_markdown_bytes(filename=filename, content=content)
         raise AppError(
             "UNSUPPORTED_SOURCE_FILE_TYPE",
-            "Only .doc, .docx, and .md source files are supported.",
+            "Only .txt, .md, .doc, and .docx source files are supported.",
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
     def _doc_to_markdown_bytes(self, *, filename: str, content: bytes) -> bytes:
+        # The external converter contract is intentionally command-based so a
+        # deployment can choose LibreOffice, antiword, or an isolated conversion
+        # service wrapper without adding that binary to the API image.
         command_template = self.settings.source_doc_converter_command
         if not command_template:
             raise AppError(
@@ -461,7 +486,7 @@ class SourceUploadService:
         if extension not in ALLOWED_SOURCE_EXTENSIONS:
             raise AppError(
                 "UNSUPPORTED_SOURCE_FILE_TYPE",
-                "Only .doc, .docx, and .md source files are supported.",
+                "Only .txt, .md, .doc, and .docx source files are supported.",
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
         return SAFE_FILENAME_PATTERN.sub("_", name)

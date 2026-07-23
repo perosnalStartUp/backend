@@ -614,8 +614,9 @@ async def login_legacy(...):
 
 ### Source Upload
 
-- `POST /api/v1/source-files/presign`
-- `POST /api/v1/source-files/complete`
+- `POST /api/v1/source/upload`
+- `GET /api/v1/source/metadata?loraId=...`
+- legacy completion only: `POST /api/v1/source-files/complete`
 
 ---
 
@@ -1159,7 +1160,7 @@ backend 行为：
 
 1. 校验 style/version 属于当前用户；
 2. 校验 version 处于 `created` 或允许重试的失败状态；
-3. 校验 presigned S3 source upload 已 complete；
+3. 校验 `source_files` 包含由 `/source/upload` 写入的有效 S3 object key；
 4. 创建或复用幂等 `training_jobs` 记录；
 5. 生成 SQS training message；
 6. `SendMessage` 到 `TRAINING_QUEUE_URL`；
@@ -1299,49 +1300,29 @@ backend 行为：
 
 ## 11.2 推荐上传流程
 
-生产方案已确认使用 presigned S3 direct upload。FastAPI 只签发 URL、校验完成状态并保存 metadata；
-不在生产路径代理训练文件字节。
+2026-07-22 决定：浏览器使用 multipart 将训练文件提交给 FastAPI；FastAPI 使用 env 中按环境选择的
+AWS region、bucket 和 credential chain 上传 S3。浏览器不接收 AWS credential 或 presigned URL。
 
-### 第一步：申请上传
+### 上传并绑定 LoRA
 
-`POST /api/v1/source-files/presign`
+`POST /api/v1/source/upload`
 
-请求：
+请求使用 `multipart/form-data`：
 
-```json
-{
-  "files": [
-    {
-      "filename": "founder-posts.md",
-      "sizeBytes": 12345,
-      "contentType": "text/markdown"
-    }
-  ]
-}
+```text
+loraId    required UUID
+file      required .md, .docx, or .doc
+localPath optional metadata
 ```
 
-响应：
+Backend 行为：
 
-```json
-{
-  "data": {
-    "datasetId": "dataset_uuid",
-    "files": [
-      {
-        "sourceId": "src_1",
-        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_1/founder-posts.md",
-        "uploadUrl": "https://...",
-        "headers": {}
-      }
-    ]
-  }
-}
-```
-
-### 第二步：前端直传对象存储
-
-- AWS production uses S3;
-- 文件内容是临时训练输入，训练流程结束后可以删除。
+1. 校验 LoRA ownership；
+2. `.doc` / `.docx` 转换成 Markdown；
+3. 使用 `source_file_lists.id` 作为 dataset id；
+4. 上传到 `datasets/{user_id}/{dataset_id}/source/{source_id}/{filename}.md`；
+5. 将 object key 写入 `source_files.file_path_server`；
+6. 返回完整 source metadata。
 
 最终训练任务消费的数据集路径必须按新 AWS 格式组织：
 
@@ -1350,52 +1331,11 @@ s3://<bucket>/datasets/{user_id}/{dataset_id}/raw.jsonl
 s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
 ```
 
-上传的原始 source object 可以是临时 staging object；训练任务入队前，backend 或离线处理流程必须能得到
-`processed.jsonl` 的 S3 URI。
+SQS message 同时携带 `sourceObjectKeys`，让 training worker 可以读取原始 Markdown source。
+`processed.jsonl` 的生成仍由 backend/offline worker/training worker 的最终职责决定。
 
-### 第三步：确认上传完成
-
-`POST /api/v1/source-files/complete`
-
-请求：
-
-```json
-{
-  "sourceIds": ["src_1", "src_2"],
-  "loraId": "lora_1"
-}
-```
-
-响应：
-
-```json
-{
-  "data": {
-    "datasetId": "dataset_uuid",
-    "sourceFileListId": "file_list_1",
-    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
-    "files": [
-      {
-        "id": "src_1",
-        "filename": "founder-posts.md",
-        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_1/founder-posts.md",
-        "uploadedAt": "2026-06-18T10:00:00Z",
-        "sizeBytes": 12345
-      }
-    ]
-  }
-}
-```
-
-2026-07-14 implementation update:
-
-- presigned uploads use staging tables `source_upload_batches` and `source_upload_files`;
-- `source_upload_batches.id` is returned as `datasetId`;
-- `source_upload_files.id` is returned as `sourceId`;
-- `complete` validates uploaded objects with S3 `HEAD`, then writes lightweight metadata into
-  `source_file_lists` / `source_files`;
-- after a terminal training callback, backend deletes temporary S3 source objects and marks
-  `source_files.file_status='deleted'`, but keeps DB metadata rows for history.
+旧 `source_upload_batches` / `source_upload_files` 表和 `/source-files/complete` 仅用于兼容已签发的历史
+batch。新的 `/source-files/presign` 路由已删除。
 
 ## 11.3 训练任务执行建议
 
@@ -1405,7 +1345,8 @@ s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
 
 1. API 创建 LoRA version；
 2. 创建 `source_file_lists` 和 `source_files`；
-3. 确认 presigned S3 upload 已完成并生成 `datasets/{user_id}/{dataset_id}/processed.jsonl`；
+3. 确认 `/source/upload` 已写入 S3 object key，并计算
+   `datasets/{user_id}/{dataset_id}/processed.jsonl`；
 4. 创建或复用 `training_jobs` 记录，状态 `queued`；
 5. 推送到 SQS training queue；
 6. Training ASG worker 消费 SQS 并异步执行训练；
@@ -1598,12 +1539,15 @@ allow_headers=["*"]
 
 ## 15. 当前前后端对接风险
 
-1. frontend 当前 `/style` 首页仍然用 mock 数据初始化，不会自动读取 backend list 接口。
-2. `generate` 当前只传 `prompt/chatId`，若 backend 未来要求完整上下文，需要同步改 frontend。
-3. `POST /outputs` 当前只传 `{id}`，MVP 应改为前端 md view 下载，或由 backend 做 no-op 兼容。
-4. `/register` 成功后 frontend 现在跳 `/`，但 `/` 还是占位页。
-5. `/forgot-password` 在 UI 中有入口，但还没有页面和完整 API 流程。
-6. 如果未来加入 summary memory，更新时机不稳定会让聊天“记忆感”忽强忽弱。
+1. `/style` 已在配置 API base URL 时读取 backend Style/version/model 数据；未配置时才使用
+   local mock fallback。
+2. generation 已统一为 `POST /api/v1/chats/{chat_id}/generate` + `{content}`，并写入
+   `messages`；不再存在 `/outputs` 调用。
+3. `/register` 成功后 frontend 仍跳 `/`，而 `/` 是 baseline 占位页，正式产品应决定跳
+   `/app` 或 onboarding。
+4. `/forgot-password` 在 UI 中有入口，但还没有页面和完整 API 流程。
+5. localhost 假 S3/SQS/worker/vLLM 全流程已通过；真实 dev AWS 与 GPU LoRA path 仍待配置验证。
+6. 如果未来加入 summary 自动维护，更新时机必须稳定，避免聊天“记忆感”忽强忽弱。
 
 ---
 
@@ -1611,13 +1555,14 @@ allow_headers=["*"]
 
 对 backend 团队，最实用的策略是：
 
-1. 先做一层兼容当前前端的 legacy 路由；
-2. 内部 service 直接按 `/api/v1` 结构组织；
-3. session 用 cookie；
-4. generation 一定落 `messages`，不要为 MVP 建 `outputs`；
-5. memory 先采用 recent messages，需要摘要时使用 `chats.summary_text`；
-6. style/LoRA 训练一定走异步 job；
-7. source 文件一定独立上传，训练结束后可删除文件内容，仅保留 LoRA info 需要的轻量文件列表。
+1. 前端直接跟随 backend 现有 `/api/v1` 业务域路由，不再扩展未被真实客户端需要的 alias；
+2. session 使用 HttpOnly opaque cookie，token hash 存 PostgreSQL `user_sessions`；
+3. generation 落 `messages`，不为 MVP 建 `outputs`；
+4. memory 使用 `summary_text + recent messages`，summary 自动更新留待长对话需求；
+5. style/LoRA 训练走异步 job，SQS publication 通过 DB outbox 支持幂等重试；
+6. source 文件通过 FastAPI 上传 S3；终态 callback 删除 S3 临时内容但保留 DB metadata，
+   paired dataset 仍是不可由训练清理删除的耐久资产；
+7. 下一阶段重点是真实 dev AWS、worker cancel 消费和 GPU vLLM LoRA path 验证。
 
 这样做的好处是：
 

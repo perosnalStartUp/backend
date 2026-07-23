@@ -36,7 +36,7 @@ Related source-of-truth documents:
 
 - No admin UI in this PR.
 - No real GPU worker implementation inside this backend repo.
-- No direct upload-through-backend for source files.
+- Source files are uploaded through FastAPI multipart and stored by the backend in AWS S3.
 - No physical delete of styles or versions in MVP.
 - No closed-source model call in the live inference path.
 
@@ -196,8 +196,8 @@ source_upload_files
 - uploaded_at timestamptz nullable
 ```
 
-Production upload uses presigned S3 direct upload. `object_key` stores the S3 object key issued by
-`POST /api/v1/source-files/presign`, for example:
+Production upload uses `POST /api/v1/source/upload`. FastAPI stores the normalized Markdown bytes
+in S3 and persists an object key such as:
 
 ```text
 datasets/{user_id}/{dataset_id}/source/{source_id}/founder-posts.md
@@ -400,7 +400,7 @@ Backend behavior:
 
 - validate current user owns the style/version;
 - validate version is `created` or a retry-allowed failed state;
-- validate presigned S3 upload is complete;
+- validate FastAPI S3 uploads exist in `source_files` with valid object keys;
 - create or reuse one idempotent `training_jobs` row;
 - send one SQS training message;
 - set `training_jobs.status = 'queued'`;

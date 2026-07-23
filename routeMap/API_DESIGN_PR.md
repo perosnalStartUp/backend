@@ -936,84 +936,29 @@ Rule:
 
 ## 5.7 Source Upload
 
-This is the missing piece in the current frontend API contract.
+Current contract, updated 2026-07-22:
 
-Recommended two-step design:
+### `POST /api/v1/source/upload`
 
-### `POST /api/v1/source-files/presign`
+Use `multipart/form-data`:
 
-Request:
-
-```json
-{
-  "files": [
-    {
-      "filename": "founder-posts.md",
-      "sizeBytes": 12345,
-      "contentType": "text/markdown",
-      "sha256": "abc"
-    }
-  ]
-}
+```text
+loraId    required UUID
+file      required .md, .docx, or .doc file
+localPath optional source metadata
 ```
 
-Response:
+FastAPI receives the file bytes, converts supported Word files to Markdown, uploads the normalized
+content to AWS S3 using backend environment credentials, and persists the S3 object key. The
+`source_file_lists.id` is the dataset id used in the object layout:
 
-```json
-{
-  "data": {
-    "datasetId": "dataset_123",
-    "files": [
-      {
-        "sourceId": "src_1",
-        "objectKey": "datasets/user_123/dataset_123/source/src_1/founder-posts.md",
-        "uploadUrl": "https://storage.example.com/...",
-        "headers": {}
-      }
-    ]
-  }
-}
+```text
+datasets/{user_id}/{source_file_list_id}/source/{source_id}/{filename}.md
 ```
 
-Production target is presigned S3 direct upload. FastAPI must not proxy file bytes in the AWS path.
-
-### `POST /api/v1/source-files/complete`
-
-Request:
-
-```json
-{
-  "sourceIds": ["src_1"],
-  "loraId": "lora_456"
-}
-```
-
-Response:
-
-```json
-{
-  "data": {
-    "datasetId": "dataset_123",
-    "sourceFileListId": "file_list_123",
-    "datasetS3Uri": "s3://bucket/datasets/user_123/dataset_123/processed.jsonl",
-    "files": [
-      {
-        "id": "src_1",
-        "filename": "founder-posts.md",
-        "objectKey": "datasets/user_123/dataset_123/source/src_1/founder-posts.md",
-        "uploadedAt": "2026-06-18T10:00:00Z",
-        "sizeBytes": 12345
-      }
-    ]
-  }
-}
-```
-
-This gives backend enough information to:
-
-- validate S3 upload completion;
-- bind source metadata to a LoRA version;
-- pass `s3://bucket/datasets/{user_id}/{dataset_id}/processed.jsonl` to the training job.
+The public `/api/v1/source-files/presign` route is removed. The historical
+`/api/v1/source-files/complete` route remains temporarily available only for already-issued staging
+batches and is not part of the current frontend flow.
 
 After the training flow completes, temporary uploaded source content can be deleted. Durable dataset
 metadata and lightweight source rows remain for status and LoRA info display.

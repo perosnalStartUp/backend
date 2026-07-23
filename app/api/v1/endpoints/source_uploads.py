@@ -12,10 +12,6 @@ from app.schemas.source_upload import (
     SourceFileListRead,
     SourceFileRead,
     SourceMetadataResponse,
-    SourcePresignedFileRead,
-    SourcePresignRequest,
-    SourcePresignResponse,
-    SourcePresignResult,
     SourceUploadCompleteRequest,
     SourceUploadCompleteResponse,
     SourceUploadCompleteResult,
@@ -23,7 +19,6 @@ from app.schemas.source_upload import (
 )
 from app.services.source_upload_service import (
     SourceFileListDetails,
-    SourcePresignDetails,
     SourceUploadCompletionDetails,
     SourceUploadService,
 )
@@ -53,23 +48,6 @@ def to_file_list_read(details: SourceFileListDetails) -> SourceFileListRead:
     )
 
 
-def to_presign_response(details: SourcePresignDetails) -> SourcePresignResponse:
-    return SourcePresignResponse(
-        data=SourcePresignResult(
-            datasetId=details.dataset_id,
-            files=[
-                SourcePresignedFileRead(
-                    sourceId=file.source_id,
-                    objectKey=file.object_key,
-                    uploadUrl=file.upload_url,
-                    headers=file.headers,
-                )
-                for file in details.files
-            ],
-        ),
-    )
-
-
 def to_complete_response(
     details: SourceUploadCompletionDetails,
 ) -> SourceUploadCompleteResponse:
@@ -92,25 +70,18 @@ def to_complete_response(
     )
 
 
-@router.post("/source-files/presign", response_model=SourcePresignResponse)
-async def presign_source_files(
-    payload: SourcePresignRequest,
-    current_user: Annotated[Profile, Depends(get_current_user)],
-    source_upload_service: Annotated[SourceUploadService, Depends(get_source_upload_service)],
-) -> SourcePresignResponse:
-    details = await source_upload_service.presign_source_files(
-        user_id=current_user.id,
-        payload=payload.files,
-    )
-    return to_presign_response(details)
-
-
 @router.post("/source-files/complete", response_model=SourceUploadCompleteResponse)
 async def complete_source_upload(
     payload: SourceUploadCompleteRequest,
     current_user: Annotated[Profile, Depends(get_current_user)],
     source_upload_service: Annotated[SourceUploadService, Depends(get_source_upload_service)],
 ) -> SourceUploadCompleteResponse:
+    """Register objects from a historical upload batch that already exists in S3.
+
+    This compatibility path validates object metadata with S3 ``HeadObject``.
+    New frontend code must use ``POST /api/v1/source/upload`` because the old
+    presign route is removed and no new batch should enter this path.
+    """
     details = await source_upload_service.complete_source_upload(
         user_id=current_user.id,
         payload=payload,
@@ -126,6 +97,13 @@ async def upload_source_file(
     file: Annotated[UploadFile, File()],
     local_path: Annotated[str | None, Form(alias="localPath")] = None,
 ) -> SourceUploadResponse:
+    """Receive one multipart source file and store it through the backend in S3.
+
+    The service validates ownership/type/size, converts supported inputs to
+    Markdown, writes the object with S3 ``PutObject``, and then commits durable
+    PostgreSQL metadata.  Training submission requires at least three files;
+    each file is limited to 5 MiB and one version is limited to 100 MiB total.
+    """
     details = await source_upload_service.upload_source_file(
         user_id=current_user.id,
         lora_id=lora_id,
@@ -141,6 +119,11 @@ async def get_source_metadata(
     source_upload_service: Annotated[SourceUploadService, Depends(get_source_upload_service)],
     lora_id: Annotated[UUID, Query(alias="loraId")],
 ) -> SourceMetadataResponse:
+    """Return retained source metadata for a LoRA version.
+
+    Terminal worker callbacks delete the temporary S3 objects and mark these
+    rows ``deleted``; the rows remain available for audit and retry UX.
+    """
     details = await source_upload_service.get_source_metadata(
         user_id=current_user.id,
         lora_id=lora_id,

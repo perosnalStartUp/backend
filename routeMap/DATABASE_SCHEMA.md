@@ -32,7 +32,7 @@ chats
 messages
 ```
 
-The AWS presigned upload flow adds 2 staging tables before uploads are bound to a LoRA version:
+Two staging tables remain from the superseded presigned-upload flow for migration compatibility:
 
 ```text
 source_upload_batches
@@ -325,7 +325,8 @@ Constraints and indexes:
 
 ### 2.7b `source_upload_files`
 
-Per-object staging metadata issued by `POST /api/v1/source-files/presign`.
+Historical per-object staging metadata created by the superseded presigned-upload flow. New
+multipart uploads write directly to `source_files` instead.
 
 SQL fields:
 
@@ -476,13 +477,15 @@ Rationale:
 1. User creates or selects a `voice_lora_sets` row.
 2. Backend creates a `loras` row with target `base_model_id`, `version`, and
    `lora_status='created'`.
-3. Frontend uploads sources by presigned S3 direct upload.
-4. Backend validates upload completion and creates one `source_file_lists` row for the LoRA and one
-   or more `source_files` rows.
+3. Frontend uploads each source to `POST /api/v1/source/upload` as multipart data.
+4. Backend converts supported files to Markdown, uploads them to S3, and creates one
+   `source_file_lists` row for the LoRA plus one or more `source_files` rows. The file-list ID is
+   the dataset ID used in the S3 object layout.
 5. Backend ensures a dataset object exists at
    `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`.
 6. Backend creates or reuses a `training_jobs` row with `status='queued'`.
-7. Backend sends an SQS message; ASG, not backend, launches training capacity.
+7. Backend sends an SQS message containing `sourceObjectKeys`; ASG, not backend, launches training
+   capacity.
 8. On worker heartbeat through `POST /api/v1/internal/training-jobs/{jobId}/status`, backend updates
    `loras.lora_status='running'` and `training_jobs.status='running'`.
 9. On success, backend updates `loras.lora_status='succeeded'`, `loras.save_path`, and

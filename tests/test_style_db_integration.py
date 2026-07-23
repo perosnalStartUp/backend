@@ -133,15 +133,14 @@ class FakeStorageClient:
     def __init__(self) -> None:
         self.deleted_objects: list[str] = []
 
-    def generate_presigned_upload_url(
+    def put_object(
         self,
         *,
         object_key: str,
-        content_type: str | None,
-        expires_in_seconds: int,
-    ) -> str:
-        _ = content_type, expires_in_seconds
-        return f"https://example.com/{object_key}"
+        content: bytes,
+        content_type: str,
+    ) -> None:
+        _ = object_key, content, content_type
 
     def get_object_info(self, *, object_key: str) -> S3ObjectInfo:
         _ = object_key
@@ -160,12 +159,8 @@ def create_style(client: TestClient, *, model_id: UUID, name: str = "Founder Lin
                 "baseModelId": str(model_id),
                 "displayVersion": "V1",
                 "shortDescription": "Original voice",
-                "sourcesMetadata": [
-                    {
-                        "filename": "founder-posts.md",
-                        "sizeBytes": 12345,
-                    },
-                ],
+                "constraints": "Keep paragraphs concise.",
+                "remarks": "Initial founder corpus.",
             },
         },
     )
@@ -185,7 +180,9 @@ def test_create_style_and_version_persist_to_local_database(
 
             assert first_version["status"] == "created"
             assert first_version["displayVersion"] == "V1"
-            assert first_version["sources"][0]["filename"] == "founder-posts.md"
+            assert first_version["sources"] == []
+            assert first_version["constraints"] == "Keep paragraphs concise."
+            assert first_version["remarks"] == "Initial founder corpus."
 
             style_row = async_run(
                 fetchrow(
@@ -206,7 +203,7 @@ def test_create_style_and_version_persist_to_local_database(
             lora_row = async_run(
                 fetchrow(
                     """
-                    select id, version, display_version, lora_status
+                    select id, version, display_version, lora_status, constraints, remarks
                     from loras
                     where id = $1
                     """,
@@ -217,6 +214,8 @@ def test_create_style_and_version_persist_to_local_database(
             assert lora_row["version"] == 1
             assert lora_row["display_version"] == "V1"
             assert lora_row["lora_status"] == "created"
+            assert lora_row["constraints"] == "Keep paragraphs concise."
+            assert lora_row["remarks"] == "Initial founder corpus."
 
             source_count = async_run(
                 fetchval(
@@ -229,21 +228,26 @@ def test_create_style_and_version_persist_to_local_database(
                     UUID(first_version["id"]),
                 ),
             )
-            assert source_count == 1
+            assert source_count == 0
 
             create_version = client.post(
                 f"/api/v1/styles/{style['id']}/versions",
                 json={
                     "baseModelId": str(style_user["model_id"]),
+                    "basedOnVersionId": first_version["id"],
                     "displayVersion": "V2",
                     "shortDescription": "Launch posts",
-                    "sourcesMetadata": [{"filename": "launch.md", "sizeBytes": 88}],
+                    "constraints": "Use one clear call to action.",
+                    "remarks": "Manual V2 notes.",
                 },
             )
             assert create_version.status_code == 200
             second_version = create_version.json()["data"]
             assert second_version["displayVersion"] == "V2"
             assert second_version["status"] == "created"
+            assert second_version["basedOnVersionId"] == first_version["id"]
+            assert second_version["constraints"] == "Use one clear call to action."
+            assert second_version["remarks"] == "Manual V2 notes."
 
             version_rows = async_run(
                 fetchval("select count(*) from loras where set_id = $1", UUID(style["id"])),
@@ -259,6 +263,14 @@ def test_create_style_and_version_persist_to_local_database(
             assert {
                 item["displayVersion"] for item in list_versions.json()["data"]
             } == {"V1", "V2"}
+            listed_second = next(
+                item
+                for item in list_versions.json()["data"]
+                if item["displayVersion"] == "V2"
+            )
+            assert listed_second["basedOnVersionId"] == first_version["id"]
+            assert listed_second["constraints"] == "Use one clear call to action."
+            assert listed_second["remarks"] == "Manual V2 notes."
     finally:
         clear_overrides()
 
@@ -378,10 +390,17 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
             version_id = UUID(created["version"]["id"])
             source_id = uuid4()
             job_id = uuid4()
-            file_list_id = async_run(
-                fetchval("select id from source_file_lists where lora_id = $1", version_id),
+            file_list_id = uuid4()
+            async_run(
+                execute(
+                    """
+                    insert into source_file_lists (id, lora_id, file_count)
+                    values ($1, $2, 1)
+                    """,
+                    file_list_id,
+                    version_id,
+                ),
             )
-            assert isinstance(file_list_id, UUID)
             object_key = (
                 f"datasets/{style_user['user_id']}/{uuid4()}/source/{source_id}/founder.md"
             )

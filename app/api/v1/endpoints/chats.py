@@ -39,6 +39,13 @@ async def list_chats(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: str | None = None,
 ) -> ChatListResponse:
+    """List the current user's chats, optionally scoped to one project.
+
+    Integration note: ``cursor`` is reserved by the API contract but is not
+    consumed yet.  Add keyset pagination in ``ChatRepository.list_by_user``
+    using the existing ``updated_at DESC, created_at DESC`` order, then encode
+    and return the last row as ``pageInfo.nextCursor``.
+    """
     _ = cursor
     chats = await workspace_service.list_chats(
         user_id=current_user.id,

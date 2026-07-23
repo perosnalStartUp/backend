@@ -23,13 +23,30 @@ class Settings(BaseSettings):
     remember_me_expire_days: int = 30
     session_cookie_secure: bool = False
 
+    # Reserved compatibility settings.  The current backend does not call
+    # Supabase: auth/session/profile data is stored through SQLAlchemy in the
+    # configured PostgreSQL database.  Wire these into a dedicated adapter only
+    # if Supabase becomes an explicit provider requirement.
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
+
+    # Live inference resource.  HttpVllmClient appends vLLM's
+    # /v1/load_lora_adapter and /v1/chat/completions paths to this base URL.
     vllm_base_url: str | None = None
     vllm_api_key: str | None = None
+    vllm_timeout_seconds: float = Field(default=60.0, gt=0)
+    vllm_runtime_lora_loading: bool = True
+    generation_recent_message_limit: int = Field(default=20, ge=1, le=100)
+    generation_max_tokens: int = Field(default=1024, ge=1)
+    generation_temperature: float = Field(default=0.7, ge=0)
 
+    # Legacy/inert names retained for env-file compatibility.  boto3 clients do
+    # not use them; use the scoped access-key fields below or the IAM credential
+    # chain instead.
     aws_account: str | None = None
     aws_pwd: str | None = None
+
+    # S3 source/adapter storage and SQS training orchestration resources.
     aws_s3_bucket: str | None = None
     aws_region: str = "us-east-1"
     aws_dev_region: str | None = None
@@ -46,8 +63,14 @@ class Settings(BaseSettings):
     aws_demo_training_queue_url: str | None = None
     training_queue_url: str | None = None
     training_callback_token: str | None = None
+    # Future worker bootstrap hook.  SQS currently carries a relative
+    # callbackPath and workers must already know the backend origin.  If that is
+    # not true in deployment, combine this base URL with callbackPath in
+    # TrainingService._training_message_body and emit an absolute callbackUrl.
     backend_callback_base_url: str | None = None
-    source_upload_local_dir: str = ".uploads/source_files"
+
+    # Optional external legacy-.doc converter command.  See
+    # SourceUploadService._doc_to_markdown_bytes for its placeholder contract.
     source_doc_converter_command: str | None = None
 
     model_config = SettingsConfigDict(

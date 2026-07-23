@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Coroutine, Iterator
+from collections.abc import AsyncIterator, Coroutine, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
@@ -11,9 +12,13 @@ import asyncpg  # type: ignore[import-untyped]
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_workspace_service
+from app.core.config import Settings
 from app.db.models.core import Profile
+from app.db.session import get_sessionmaker
 from app.main import app
+from app.services.vllm_client import VllmGenerationResult
+from app.services.workspace_service import WorkspaceService
 
 T = TypeVar("T")
 
@@ -131,11 +136,43 @@ def db_ids() -> Iterator[dict[str, UUID]]:
         async_run(execute("delete from user_profiles where id = $1", ids["user_id"]))
 
 
-def override_current_user(user_id: UUID) -> None:
+@dataclass
+class FakeInferenceClient:
+    requests: list[dict[str, object]] = field(default_factory=list)
+
+    async def generate(
+        self,
+        *,
+        base_model: str,
+        lora_name: str,
+        lora_path: str,
+        messages: list[dict[str, str]],
+    ) -> VllmGenerationResult:
+        self.requests.append(
+            {
+                "base_model": base_model,
+                "lora_name": lora_name,
+                "lora_path": lora_path,
+                "messages": messages,
+            },
+        )
+        return VllmGenerationResult(content="A warmer launch email.", completion_tokens=5)
+
+
+def override_current_user(user_id: UUID) -> FakeInferenceClient:
     async def fake_current_user() -> Profile:
         return Profile(id=user_id, email=f"{user_id.hex}@example.com")
 
+    inference = FakeInferenceClient()
+
+    async def workspace_service_override() -> AsyncIterator[WorkspaceService]:
+        sessionmaker = get_sessionmaker()
+        async with sessionmaker() as session:
+            yield WorkspaceService(session, Settings(), inference=inference)
+
     app.dependency_overrides[get_current_user] = fake_current_user
+    app.dependency_overrides[get_workspace_service] = workspace_service_override
+    return inference
 
 
 def clear_overrides() -> None:
@@ -143,7 +180,7 @@ def clear_overrides() -> None:
 
 
 def test_projects_and_chats_work_against_dev_database(db_ids: dict[str, UUID]) -> None:
-    override_current_user(db_ids["user_id"])
+    inference = override_current_user(db_ids["user_id"])
     try:
         with TestClient(app) as client:
             create_project = client.post(
@@ -199,8 +236,11 @@ def test_projects_and_chats_work_against_dev_database(db_ids: dict[str, UUID]) -
                 f"/api/v1/chats/{chat['id']}/generate",
                 json={"content": "Make it warmer."},
             )
-            assert generate.status_code == 501
-            assert generate.json()["error"]["code"] == "GENERATION_NOT_IMPLEMENTED"
+            assert generate.status_code == 200
+            assert generate.json()["data"]["content"] == "A warmer launch email."
+            assert generate.json()["data"]["sequenceNumber"] == 4
+            assert inference.requests[0]["lora_name"] == str(db_ids["lora_id"])
+            assert inference.requests[0]["lora_path"] == f"s3://test/{db_ids['user_id'].hex}"
 
         stored_workspace_name = async_run(
             fetchval("select workspace_name from workspaces where id = $1", UUID(project["id"])),
@@ -212,6 +252,10 @@ def test_projects_and_chats_work_against_dev_database(db_ids: dict[str, UUID]) -
         clear_overrides()
     assert stored_workspace_name == project["name"]
     assert stored_chat_title == chat["title"]
+    stored_turn_count = async_run(
+        fetchval("select count(*) from messages where chat_id = $1", UUID(chat["id"])),
+    )
+    assert stored_turn_count == 4
 
 
 def test_message_edges_work_against_dev_database(db_ids: dict[str, UUID]) -> None:

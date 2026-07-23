@@ -6,16 +6,37 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
+from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.models.core import Chat, Message, Workspace
 from app.repositories.chats import ChatRepository, LoraRepository, ModelRepository
 from app.repositories.messages import MessageRepository
 from app.repositories.workspaces import WorkspaceRepository
+from app.services.vllm_client import InferenceClient
 
 
 class WorkspaceService:
-    def __init__(self, db: AsyncSession) -> None:
+    """Persist workspace/chat state and bridge generation to an inference client.
+
+    PostgreSQL stores projects, chats, and ordered message history.  Generation
+    uses ``chats.summary_text`` when present plus a configured recent-message
+    window, then calls the injected vLLM adapter and commits a user/assistant
+    pair in one transaction.
+
+    Integration note: no component currently writes ``summary_text``.  When
+    long conversations require compaction, add a configurable summarization job
+    that updates that column and records the message sequence it covers.
+    """
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        settings: Settings,
+        inference: InferenceClient | None = None,
+    ) -> None:
         self.db = db
+        self.settings = settings
+        self.inference = inference
         self.workspaces = WorkspaceRepository(db)
         self.chats = ChatRepository(db)
         self.messages = MessageRepository(db)
@@ -136,24 +157,96 @@ class WorkspaceService:
         chat_id: UUID,
         content: str,
     ) -> Message:
-        # TODO(generate): persist the user turn, call vLLM with recent messages and LoRA,
-        # then persist the assistant turn in one consistent chat-turn workflow.
-        self._require_nonblank(content, field_name="content")
-        await self._get_owned_chat(user_id=user_id, chat_id=chat_id)
-        raise AppError(
-            "GENERATION_NOT_IMPLEMENTED",
-            "Chat generation is reserved but not implemented yet.",
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            details={
-                "todo": [
-                    "load chat.model_id, chat.lora_id, and recent messages",
-                    "append the user message with the next sequence_number",
-                    "call the configured vLLM API with timeout/error handling",
-                    "append the assistant response to messages.content",
-                    "optionally update chats.summary_text for memory compaction",
-                ],
-            },
+        """Generate with the selected base model/LoRA and persist the successful pair."""
+        normalized_content = self._require_nonblank(content, field_name="content")
+        chat = await self._lock_owned_chat(user_id=user_id, chat_id=chat_id)
+        model = await self.models.get_active_by_id(chat.model_id)
+        if model is None:
+            raise AppError(
+                "MODEL_NOT_AVAILABLE",
+                "Chat model is not available.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+        lora = await self.loras.get_owned_by_id(lora_id=chat.lora_id, user_id=user_id)
+        if lora is None:
+            raise AppError(
+                "LORA_NOT_FOUND",
+                "Chat LoRA was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        if lora.lora_status != "succeeded" or not lora.save_path:
+            raise AppError(
+                "LORA_NOT_READY",
+                "Chat LoRA is not ready for generation.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+        if lora.base_model_id != model.id:
+            raise AppError(
+                "MODEL_LORA_MISMATCH",
+                "Chat model does not match the selected LoRA base model.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+        if self.inference is None:
+            raise AppError(
+                "VLLM_NOT_CONFIGURED",
+                "The vLLM inference client is not configured.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        recent_messages = await self.messages.list_recent(
+            chat_id=chat.id,
+            limit=self.settings.generation_recent_message_limit,
         )
+        inference_messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are the live writing assistant for this chat. Follow the loaded LoRA "
+                    "adapter's writing style and answer the user's request directly."
+                ),
+            },
+        ]
+        if chat.summary_text:
+            inference_messages.append(
+                {
+                    "role": "system",
+                    "content": f"Conversation summary:\n{chat.summary_text}",
+                },
+            )
+        inference_messages.extend(
+            {"role": message.role, "content": message.content}
+            for message in recent_messages
+            if message.role in {"user", "assistant", "system"}
+        )
+        inference_messages.append({"role": "user", "content": normalized_content})
+
+        try:
+            result = await self.inference.generate(
+                base_model=model.provider_model_id or model.model_name,
+                lora_name=str(lora.id),
+                lora_path=lora.save_path,
+                messages=inference_messages,
+            )
+            next_sequence = await self.messages.next_sequence_number(chat_id=chat.id)
+            await self.messages.create(
+                chat_id=chat.id,
+                sequence_number=next_sequence,
+                role="user",
+                content=normalized_content,
+            )
+            assistant = await self.messages.create(
+                chat_id=chat.id,
+                sequence_number=next_sequence + 1,
+                role="assistant",
+                content=result.content,
+                token_count=result.completion_tokens,
+            )
+            await self.messages.touch_chat(chat_id=chat.id)
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+        return assistant
 
     async def _get_owned_workspace(self, *, user_id: UUID, workspace_id: UUID) -> Workspace:
         workspace = await self.workspaces.get_by_id_for_user(
@@ -170,6 +263,16 @@ class WorkspaceService:
 
     async def _get_owned_chat(self, *, user_id: UUID, chat_id: UUID) -> Chat:
         chat = await self.chats.get_by_id_for_user(chat_id=chat_id, user_id=user_id)
+        if chat is None:
+            raise AppError(
+                "CHAT_NOT_FOUND",
+                "Chat was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        return chat
+
+    async def _lock_owned_chat(self, *, user_id: UUID, chat_id: UUID) -> Chat:
+        chat = await self.chats.lock_by_id_for_user(chat_id=chat_id, user_id=user_id)
         if chat is None:
             raise AppError(
                 "CHAT_NOT_FOUND",

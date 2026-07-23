@@ -297,7 +297,6 @@ def test_create_style_delegates_to_style_service() -> None:
                 "baseModelId": str(MODEL_ID),
                 "displayVersion": "V1",
                 "shortDescription": "Original voice",
-                "sourcesMetadata": [{"filename": "founder-posts.md", "sizeBytes": 12345}],
             },
         },
     )
@@ -322,7 +321,6 @@ def test_version_routes_use_style_service() -> None:
         json={
             "baseModelId": str(MODEL_ID),
             "displayVersion": "V2",
-            "sourcesMetadata": [{"filename": "new-posts.md", "sizeBytes": 99}],
         },
     )
     activate_response = client.post(

@@ -20,18 +20,10 @@ class BaseModelListResponse(BaseModel):
     data: list[BaseModelRead]
 
 
-class SourceMetadata(BaseModel):
-    filename: str = Field(min_length=1)
-    sizeBytes: int | None = Field(default=None, ge=0)
-    fingerprint: str | None = None
-    contentType: str | None = None
-
-
 class CreateStyleInitialVersion(BaseModel):
     baseModelId: UUID
     displayVersion: str | None = Field(default=None, min_length=1)
     shortDescription: str | None = None
-    sourcesMetadata: list[SourceMetadata] = Field(default_factory=list)
     constraints: str | None = None
     remarks: str | None = None
 
@@ -44,7 +36,6 @@ class CreateStyleRequest(BaseModel):
     baseModelId: UUID | None = None
     displayVersion: str | None = Field(default=None, min_length=1)
     shortDescription: str | None = None
-    sourcesMetadata: list[SourceMetadata] = Field(default_factory=list)
     constraints: str | None = None
     remarks: str | None = None
 
@@ -54,7 +45,6 @@ class CreateStyleVersionRequest(BaseModel):
     basedOnVersionId: UUID | None = None
     displayVersion: str | None = Field(default=None, min_length=1)
     shortDescription: str | None = None
-    sourcesMetadata: list[SourceMetadata] = Field(default_factory=list)
     constraints: str | None = None
     remarks: str | None = None
 

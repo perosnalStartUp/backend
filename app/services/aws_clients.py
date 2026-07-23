@@ -16,13 +16,15 @@ class S3ObjectInfo:
 
 
 class ObjectStorageClient(Protocol):
-    def generate_presigned_upload_url(
+    """Minimal S3 contract used by source upload, legacy completion, and cleanup."""
+
+    def put_object(
         self,
         *,
         object_key: str,
-        content_type: str | None,
-        expires_in_seconds: int,
-    ) -> str: ...
+        content: bytes,
+        content_type: str,
+    ) -> None: ...
 
     def get_object_info(self, *, object_key: str) -> S3ObjectInfo: ...
 
@@ -30,32 +32,34 @@ class ObjectStorageClient(Protocol):
 
 
 class TrainingQueueClient(Protocol):
+    """Minimal queue contract for publishing one JSON training-job message."""
+
     def send_message(self, *, body: dict[str, object]) -> str | None: ...
 
 
 class Boto3S3StorageClient:
+    """Implement object storage with S3 PutObject, HeadObject, and DeleteObject.
+
+    The client uses the environment-scoped region, bucket, and optional explicit
+    credentials from ``Settings``.  If explicit keys are absent, boto3's normal
+    IAM role/profile credential chain is used.
+    """
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def generate_presigned_upload_url(
+    def put_object(
         self,
         *,
         object_key: str,
-        content_type: str | None,
-        expires_in_seconds: int,
-    ) -> str:
-        params: dict[str, object] = {
-            "Bucket": self._bucket_name(),
-            "Key": object_key,
-        }
-        if content_type:
-            params["ContentType"] = content_type
-        return str(
-            self._client().generate_presigned_url(
-                "put_object",
-                Params=params,
-                ExpiresIn=expires_in_seconds,
-            ),
+        content: bytes,
+        content_type: str,
+    ) -> None:
+        self._client().put_object(
+            Bucket=self._bucket_name(),
+            Key=object_key,
+            Body=content,
+            ContentType=content_type,
         )
 
     def get_object_info(self, *, object_key: str) -> S3ObjectInfo:
@@ -94,6 +98,12 @@ class Boto3S3StorageClient:
 
 
 class Boto3SqsTrainingQueueClient:
+    """Publish the training contract with SQS SendMessage.
+
+    Only the backend publishes.  ASG/GPU worker provisioning and message
+    consumption belong to infrastructure/worker code outside this repository.
+    """
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 

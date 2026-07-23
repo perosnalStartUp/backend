@@ -23,7 +23,7 @@ modified.
 
 The backend moves from a local MVP training placeholder toward an AWS production structure:
 
-1. Source uploads use presigned S3 direct upload.
+1. Source uploads use multipart FastAPI upload; FastAPI writes normalized Markdown to S3.
 2. Backend submits training jobs to SQS.
 3. Training capacity is managed by ASG, not by backend `RunInstances`.
 4. Training workers report status back to backend through an internal POST endpoint.
@@ -62,10 +62,9 @@ Backend must not:
 
 ### 3.2 Source Upload
 
-Use presigned S3 direct upload for production.
-
-FastAPI signs upload URLs, validates completion, and persists metadata. It must not proxy training
-file bytes in the AWS path.
+Use `POST /api/v1/source/upload` for production. FastAPI receives multipart file bytes, converts
+supported Word sources to Markdown, writes the normalized content to S3 using environment-scoped
+AWS settings, and persists the object key. The browser never receives AWS credentials.
 
 ### 3.3 Status State Machine
 
@@ -153,56 +152,30 @@ Important:
 
 ## 5. API Contract Updates
 
-### 5.1 Presign Source Upload
+### 5.1 Upload Source File
 
 ```text
-POST /api/v1/source-files/presign
+POST /api/v1/source/upload
 ```
 
-Response shape:
-
-```json
-{
-  "data": {
-    "datasetId": "dataset_uuid",
-    "files": [
-      {
-        "sourceId": "src_uuid",
-        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_uuid/founder-posts.md",
-        "uploadUrl": "https://...",
-        "headers": {}
-      }
-    ]
-  }
-}
-```
-
-### 5.2 Complete Source Upload
+Request shape is `multipart/form-data`:
 
 ```text
-POST /api/v1/source-files/complete
+loraId    required UUID
+file      required .md, .docx, or .doc
+localPath optional metadata
 ```
 
-Response shape:
+The returned source metadata stores an object key under:
 
-```json
-{
-  "data": {
-    "datasetId": "dataset_uuid",
-    "sourceFileListId": "file_list_uuid",
-    "datasetS3Uri": "s3://bucket/datasets/user_uuid/dataset_uuid/processed.jsonl",
-    "files": [
-      {
-        "id": "src_uuid",
-        "filename": "founder-posts.md",
-        "objectKey": "datasets/user_uuid/dataset_uuid/source/src_uuid/founder-posts.md",
-        "uploadedAt": "2026-07-14T20:00:00Z",
-        "sizeBytes": 12345
-      }
-    ]
-  }
-}
+```text
+datasets/{user_id}/{source_file_list_id}/source/{source_id}/{filename}.md
 ```
+
+### 5.2 Legacy Upload Completion
+
+`POST /api/v1/source-files/complete` remains temporarily available for historical staging batches.
+The public presign route is removed and new frontend flows do not use this endpoint.
 
 ### 5.3 Submit Training Job
 
@@ -322,12 +295,11 @@ source_upload_files
 
 Do not add tables without a migration.
 
-Implementation update 2026-07-14:
+Implementation update 2026-07-22:
 
-- staging tables are selected for the AWS presigned upload path;
-- `source_upload_batches.id` is the public `datasetId`;
-- `source_upload_files.id` is the public `sourceId`;
-- `source_files.file_path_server` stores the S3 object key after `/source-files/complete`;
+- staging tables remain only for already-issued historical batches;
+- `source_file_lists.id` is the dataset id for new multipart uploads;
+- `source_files.file_path_server` stores the S3 object key after `/source/upload`;
 - DB metadata is preserved after training, but temporary S3 source objects are deleted when a
   worker reports `succeeded`, `failed`, or `canceled` through the internal callback.
 
@@ -340,12 +312,12 @@ Implementation update 2026-07-14:
    - `TRAINING_CALLBACK_TOKEN`
    - `VLLM_BASE_URL`
 2. Add AWS service adapters:
-   - S3 presign and object validation
+   - S3 object upload, validation, and cleanup
    - SQS send message
    - EC2 tagged zombie termination
 3. Add source upload endpoints:
-   - `POST /api/v1/source-files/presign`
-   - `POST /api/v1/source-files/complete`
+   - `POST /api/v1/source/upload`
+   - `GET /api/v1/source/metadata`
 4. Add training service and endpoint:
    - `POST /api/v1/styles/{styleId}/versions/{versionId}/training-jobs`
 5. Add internal callback endpoint:
@@ -377,7 +349,7 @@ Implementation update 2026-07-14:
 
 ## 10. Acceptance Criteria
 
-- Source files can be uploaded via presigned S3 URL.
+- Source files can be uploaded through FastAPI and stored in S3 without exposing AWS credentials.
 - Training job submission creates or reuses one idempotent `training_jobs` row.
 - Training submission sends one SQS message with the fixed S3 prefixes.
 - `training_jobs.status` uses only `queued`, `running`, `succeeded`, `failed`, `canceled`.
@@ -391,7 +363,8 @@ Implementation update 2026-07-14:
 
 ## 11. Open Questions
 
-1. Resolved 2026-07-14: use explicit source upload staging tables for presigned uploads.
+1. Resolved 2026-07-22: new uploads use `source_file_lists.id` as dataset id; staging tables remain
+   only for migration compatibility.
 2. Whether `source_files.file_path_server` should be renamed or supplemented with `object_key`.
 3. Whether dataset conversion to `processed.jsonl` happens in backend, a separate offline worker,
    or the training worker before training starts.

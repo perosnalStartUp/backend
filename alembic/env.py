@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import app.db.models  # noqa: F401
 from alembic import context
+from app.core.config import Settings
 from app.db.base import Base
 
 config = context.config
@@ -21,7 +22,7 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    url = os.environ.get("DATABASE_URL") or config.get_main_option("sqlalchemy.url")
+    url = os.environ.get("DATABASE_URL") or Settings().database_url
     if not url:
         raise RuntimeError("DATABASE_URL is required for Alembic migrations.")
     if url.startswith("postgres://"):

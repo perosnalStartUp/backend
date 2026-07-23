@@ -20,8 +20,14 @@ class SourceUploadRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_owned_lora(self, *, lora_id: UUID, user_id: UUID) -> Lora | None:
-        result = await self.session.execute(
+    async def get_owned_lora(
+        self,
+        *,
+        lora_id: UUID,
+        user_id: UUID,
+        for_update: bool = False,
+    ) -> Lora | None:
+        statement = (
             select(Lora)
             .join(VoiceLoraSet, VoiceLoraSet.id == Lora.set_id)
             .where(
@@ -29,8 +35,11 @@ class SourceUploadRepository:
                 Lora.lora_status != "deleted",
                 VoiceLoraSet.user_id == user_id,
                 VoiceLoraSet.set_status != "deleted",
-            ),
+            )
         )
+        if for_update:
+            statement = statement.with_for_update(of=Lora)
+        result = await self.session.execute(statement)
         return result.scalar_one_or_none()
 
     async def get_file_list(self, *, lora_id: UUID) -> SourceFileList | None:
@@ -51,23 +60,51 @@ class SourceUploadRepository:
     async def create_source_file(
         self,
         *,
+        source_id: UUID,
         file_list_id: UUID,
         filename: str,
         local_path: str | None,
         server_path: str,
         size_bytes: int,
+        content_sha256: str | None = None,
     ) -> SourceFile:
         source = SourceFile(
+            id=source_id,
             file_list_id=file_list_id,
             file_name=filename,
             file_path_local=local_path,
             file_path_server=server_path,
             file_size=size_bytes,
+            content_sha256=content_sha256,
             file_status="uploaded",
         )
         self.session.add(source)
         await self.session.flush()
         return source
+
+    async def get_uploaded_file_by_hash(
+        self,
+        *,
+        file_list_id: UUID,
+        content_sha256: str,
+    ) -> SourceFile | None:
+        result = await self.session.execute(
+            select(SourceFile).where(
+                SourceFile.file_list_id == file_list_id,
+                SourceFile.content_sha256 == content_sha256,
+                SourceFile.file_status == "uploaded",
+            ),
+        )
+        return result.scalar_one_or_none()
+
+    async def uploaded_size_bytes(self, *, file_list_id: UUID) -> int:
+        result = await self.session.execute(
+            select(func.coalesce(func.sum(SourceFile.file_size), 0)).where(
+                SourceFile.file_list_id == file_list_id,
+                SourceFile.file_status == "uploaded",
+            ),
+        )
+        return int(result.scalar_one() or 0)
 
     async def source_file_exists(self, *, file_list_id: UUID, server_path: str) -> bool:
         result = await self.session.execute(

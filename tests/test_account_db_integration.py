@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import get_settings
-from app.core.security import hash_password, session_store
+from app.core.security import hash_password
 from app.main import app
 
 T = TypeVar("T")
@@ -80,11 +80,9 @@ def account_user() -> Iterator[dict[str, object]]:
             user["plan"],
         ),
     )
-    session_store.clear()
     try:
         yield user
     finally:
-        session_store.clear()
         async_run(execute("delete from user_profiles where id = $1", user_id))
 
 
@@ -172,3 +170,44 @@ def test_account_profile_edges_work_against_dev_database(
         missing_name = client.patch("/api/v1/user/account/profile", json={})
         assert missing_name.status_code == 422
         assert missing_name.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_session_is_database_backed_across_clients_and_revoked_on_logout(
+    account_user: dict[str, object],
+) -> None:
+    cookie_name = get_settings().session_cookie_name
+    with TestClient(app) as first_client:
+        login = first_client.post(
+            "/api/v1/user/login",
+            json={
+                "email": account_user["email"],
+                "password": account_user["password"],
+                "remember": False,
+            },
+        )
+        assert login.status_code == 200
+        session_token = login.cookies.get(cookie_name)
+        assert session_token is not None
+
+    stored_sessions = async_run(
+        fetchval(
+            "select count(*) from user_sessions where user_id = $1",
+            account_user["id"],
+        ),
+    )
+    assert stored_sessions == 1
+
+    with TestClient(app) as second_client:
+        second_client.cookies.set(cookie_name, session_token)
+        settings = second_client.get("/api/v1/user/account/settings")
+        assert settings.status_code == 200
+        logout = second_client.post("/api/v1/user/logout")
+        assert logout.status_code == 200
+
+    remaining_sessions = async_run(
+        fetchval(
+            "select count(*) from user_sessions where user_id = $1",
+            account_user["id"],
+        ),
+    )
+    assert remaining_sessions == 0

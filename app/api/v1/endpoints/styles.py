@@ -88,11 +88,11 @@ def to_version_read(details: StyleVersionDetails) -> StyleVersionRead:
         displayVersion=details.lora.display_version,
         shortDescription=details.lora.description,
         baseModelId=details.lora.base_model_id,
-        basedOnVersionId=None,
+        basedOnVersionId=details.lora.based_on_lora_id,
         status=details.lora.lora_status,
         sources=[to_source_read(source) for source in details.sources],
-        remarks=None,
-        constraints=None,
+        remarks=details.lora.remarks,
+        constraints=details.lora.constraints,
         createdAt=details.lora.created_at,
         updatedAt=details.lora.updated_at,
         trainingJobId=details.training_job.id if details.training_job is not None else None,
@@ -216,6 +216,13 @@ async def cancel_training_job(
     current_user: Annotated[Profile, Depends(get_current_user)],
     style_service: Annotated[StyleService, Depends(get_style_service)],
 ) -> CancelTrainingJobResponse:
+    """Record a cooperative cancellation request in PostgreSQL.
+
+    This endpoint deliberately does not connect to a GPU instance.  Future
+    worker integration must consume cancellation by polling a dedicated job
+    control endpoint or by subscribing to a cancellation queue, then post the
+    final ``canceled`` status to the internal callback below.
+    """
     job = await style_service.cancel_training_job(user_id=current_user.id, job_id=job_id)
     return CancelTrainingJobResponse(
         data=CancelTrainingJobRead(jobId=job.id, status=job.status),
@@ -233,6 +240,13 @@ async def submit_training_job(
     current_user: Annotated[Profile, Depends(get_current_user)],
     training_service: Annotated[TrainingService, Depends(get_training_service)],
 ) -> SubmitTrainingJobResponse:
+    """Persist a training job and publish its worker contract to AWS SQS.
+
+    The SQS message contains source S3 object keys, output/log/checkpoint
+    prefixes, model/LoRA identifiers, and the callback path.  An outbox row is
+    committed before publish so retrying this same API can safely retry a
+    failed queue send.
+    """
     submitted = await training_service.submit_training_job(
         user_id=current_user.id,
         style_id=style_id,
@@ -262,6 +276,12 @@ async def training_status_callback(
         Header(alias="X-Training-Callback-Token"),
     ] = None,
 ) -> TrainingStatusCallbackResponse:
+    """Accept authenticated running/terminal status updates from the GPU worker.
+
+    Workers authenticate with ``X-Training-Callback-Token``.  A successful
+    callback records the adapter S3 URI; every terminal callback deletes the
+    temporary source objects while retaining their PostgreSQL metadata.
+    """
     accepted = await training_service.accept_status_callback(
         job_id=job_id,
         callback_token=callback_token,
