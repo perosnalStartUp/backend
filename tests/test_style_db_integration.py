@@ -11,12 +11,13 @@ import asyncpg  # type: ignore[import-untyped]
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_current_user, get_training_service
+from app.api.deps import get_current_user, get_style_service, get_training_service
 from app.core.config import Settings
 from app.db.models.core import Profile
 from app.db.session import get_sessionmaker
 from app.main import app
 from app.services.aws_clients import S3ObjectInfo
+from app.services.style_service import StyleService
 from app.services.training_service import TrainingService
 
 T = TypeVar("T")
@@ -132,6 +133,8 @@ def clear_overrides() -> None:
 class FakeStorageClient:
     def __init__(self) -> None:
         self.deleted_objects: list[str] = []
+        self.deleted_prefixes: list[str] = []
+        self.fail_prefix_delete = False
 
     def put_object(
         self,
@@ -148,6 +151,12 @@ class FakeStorageClient:
 
     def delete_object(self, *, object_key: str) -> None:
         self.deleted_objects.append(object_key)
+
+    def delete_prefix(self, *, object_prefix: str) -> int:
+        self.deleted_prefixes.append(object_prefix)
+        if self.fail_prefix_delete:
+            raise RuntimeError("simulated prefix deletion failure")
+        return 5
 
 
 def create_style(client: TestClient, *, model_id: UUID, name: str = "Founder LinkedIn") -> dict:
@@ -260,13 +269,9 @@ def test_create_style_and_version_persist_to_local_database(
 
             list_versions = client.get(f"/api/v1/styles/{style['id']}/versions")
             assert list_versions.status_code == 200
-            assert {
-                item["displayVersion"] for item in list_versions.json()["data"]
-            } == {"V1", "V2"}
+            assert {item["displayVersion"] for item in list_versions.json()["data"]} == {"V1", "V2"}
             listed_second = next(
-                item
-                for item in list_versions.json()["data"]
-                if item["displayVersion"] == "V2"
+                item for item in list_versions.json()["data"] if item["displayVersion"] == "V2"
             )
             assert listed_second["basedOnVersionId"] == first_version["id"]
             assert listed_second["constraints"] == "Use one clear call to action."
@@ -401,10 +406,10 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
                     version_id,
                 ),
             )
-            object_key = (
-                f"datasets/{style_user['user_id']}/{uuid4()}/source/{source_id}/founder.md"
-            )
-            adapter_uri = f"s3://bucket/adapters/{style_user['user_id']}/{job_id}/"
+            object_key = f"datasets/{style_user['user_id']}/{uuid4()}/source/{source_id}/founder.md"
+            artifact_sha256 = "a" * 64
+            adapter_uri = f"s3://bucket/adapters/{style_user['user_id']}/{job_id}/v1/"
+            adapter_output_prefix = f"s3://bucket/adapters/{style_user['user_id']}/{job_id}/"
             async_run(
                 execute(
                     """
@@ -452,21 +457,26 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
                     version_id,
                     style_user["model_id"],
                     f"s3://bucket/datasets/{style_user['user_id']}/dataset/processed.jsonl",
-                    adapter_uri,
+                    adapter_output_prefix,
                     f"s3://bucket/checkpoints/{job_id}/",
                     f"s3://bucket/training-logs/{job_id}/",
                 ),
             )
 
+            success_payload = {
+                "status": "succeeded",
+                "adapterS3Uri": adapter_uri,
+                "artifactVersion": "v1",
+                "artifactSha256": artifact_sha256,
+                "trainingLogPath": f"s3://bucket/training-logs/{job_id}/stdout.log",
+                "metricsS3Uri": f"s3://bucket/training-logs/{job_id}/metrics.json",
+            }
+            callback_url = f"/api/v1/internal/training-jobs/{job_id}/status"
+            callback_headers = {"X-Training-Callback-Token": "callback-secret"}
             response = client.post(
-                f"/api/v1/internal/training-jobs/{job_id}/status",
-                headers={"X-Training-Callback-Token": "callback-secret"},
-                json={
-                    "status": "succeeded",
-                    "adapterS3Uri": adapter_uri,
-                    "trainingLogPath": f"s3://bucket/training-logs/{job_id}/stdout.log",
-                    "metricsS3Uri": f"s3://bucket/training-logs/{job_id}/metrics.json",
-                },
+                callback_url,
+                headers=callback_headers,
+                json=success_payload,
             )
             assert response.status_code == 200
             assert response.json()["data"] == {
@@ -474,6 +484,19 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
                 "status": "succeeded",
                 "accepted": True,
             }
+            repeated = client.post(
+                callback_url,
+                headers=callback_headers,
+                json=success_payload,
+            )
+            assert repeated.status_code == 200
+            conflicting = client.post(
+                callback_url,
+                headers=callback_headers,
+                json={**success_payload, "artifactSha256": "d" * 64},
+            )
+            assert conflicting.status_code == 409
+            assert conflicting.json()["error"]["code"] == "TRAINING_ARTIFACT_CONFLICT"
 
             stored = async_run(
                 fetchrow(
@@ -481,8 +504,12 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
                     select
                         tj.status as job_status,
                         tj.adapter_s3_uri,
+                        tj.artifact_version as job_artifact_version,
+                        tj.artifact_sha256 as job_artifact_sha256,
                         l.lora_status,
                         l.save_path,
+                        l.artifact_version as lora_artifact_version,
+                        l.artifact_sha256 as lora_artifact_sha256,
                         sf.file_status,
                         sf.deleted_at
                     from training_jobs tj
@@ -498,11 +525,218 @@ def test_training_success_callback_deletes_s3_source_objects_but_keeps_metadata(
             assert stored is not None
             assert stored["job_status"] == "succeeded"
             assert stored["adapter_s3_uri"] == adapter_uri
+            assert stored["job_artifact_version"] == "v1"
+            assert stored["job_artifact_sha256"] == artifact_sha256
             assert stored["lora_status"] == "succeeded"
             assert stored["save_path"] == adapter_uri
+            assert stored["lora_artifact_version"] == "v1"
+            assert stored["lora_artifact_sha256"] == artifact_sha256
             assert stored["file_status"] == "deleted"
             assert stored["deleted_at"] is not None
             assert fake_storage.deleted_objects == [object_key]
+    finally:
+        clear_overrides()
+
+
+def test_delete_version_enqueues_and_completes_exact_artifact_prefix_cleanup(
+    style_user: dict[str, UUID],
+) -> None:
+    override_current_user(style_user["user_id"])
+    fake_storage = FakeStorageClient()
+
+    async def style_service_override() -> AsyncIterator[StyleService]:
+        sessionmaker = get_sessionmaker()
+        async with sessionmaker() as session:
+            yield StyleService(
+                session,
+                Settings(aws_s3_bucket="bucket"),
+                storage=fake_storage,
+            )
+
+    app.dependency_overrides[get_style_service] = style_service_override
+    try:
+        with TestClient(app) as client:
+            created = create_style(
+                client,
+                model_id=style_user["model_id"],
+                name="Artifact Cleanup",
+            )
+            style_id = UUID(created["style"]["id"])
+            version_id = UUID(created["version"]["id"])
+            job_id = uuid4()
+            artifact_prefix = f"adapters/{style_user['user_id']}/{job_id}/v1/"
+            artifact_uri = f"s3://bucket/{artifact_prefix}"
+            async_run(
+                execute(
+                    """
+                    update loras
+                    set lora_status = 'succeeded',
+                        save_path = $2,
+                        artifact_version = 'v1',
+                        artifact_sha256 = $3
+                    where id = $1
+                    """,
+                    version_id,
+                    artifact_uri,
+                    "b" * 64,
+                ),
+            )
+            async_run(
+                execute(
+                    """
+                    insert into training_jobs (
+                        id,
+                        lora_id,
+                        model_id,
+                        status,
+                        adapter_s3_uri,
+                        artifact_version,
+                        artifact_sha256
+                    )
+                    values ($1, $2, $3, 'succeeded', $4, 'v1', $5)
+                    """,
+                    job_id,
+                    version_id,
+                    style_user["model_id"],
+                    artifact_uri,
+                    "b" * 64,
+                ),
+            )
+
+            response = client.delete(
+                f"/api/v1/styles/{style_id}/versions/{version_id}",
+            )
+            assert response.status_code == 200
+            assert fake_storage.deleted_prefixes == [artifact_prefix]
+
+            cleanup = async_run(
+                fetchrow(
+                    """
+                    select completed_at, attempt_count, last_error
+                    from artifact_cleanup_outbox
+                    where lora_id = $1
+                    """,
+                    version_id,
+                ),
+            )
+            assert cleanup is not None
+            assert cleanup["completed_at"] is not None
+            assert cleanup["attempt_count"] == 1
+            assert cleanup["last_error"] is None
+    finally:
+        clear_overrides()
+
+
+def test_failed_artifact_cleanup_remains_pending_and_can_be_retried(
+    style_user: dict[str, UUID],
+) -> None:
+    override_current_user(style_user["user_id"])
+    fake_storage = FakeStorageClient()
+    fake_storage.fail_prefix_delete = True
+
+    async def style_service_override() -> AsyncIterator[StyleService]:
+        sessionmaker = get_sessionmaker()
+        async with sessionmaker() as session:
+            yield StyleService(
+                session,
+                Settings(aws_s3_bucket="bucket"),
+                storage=fake_storage,
+            )
+
+    app.dependency_overrides[get_style_service] = style_service_override
+    try:
+        with TestClient(app) as client:
+            created = create_style(
+                client,
+                model_id=style_user["model_id"],
+                name="Artifact Cleanup Retry",
+            )
+            style_id = UUID(created["style"]["id"])
+            version_id = UUID(created["version"]["id"])
+            job_id = uuid4()
+            artifact_prefix = f"adapters/{style_user['user_id']}/{job_id}/v2/"
+            artifact_uri = f"s3://bucket/{artifact_prefix}"
+            async_run(
+                execute(
+                    """
+                    update loras
+                    set lora_status = 'succeeded',
+                        save_path = $2,
+                        artifact_version = 'v2',
+                        artifact_sha256 = $3
+                    where id = $1
+                    """,
+                    version_id,
+                    artifact_uri,
+                    "c" * 64,
+                ),
+            )
+            async_run(
+                execute(
+                    """
+                    insert into training_jobs (
+                        id,
+                        lora_id,
+                        model_id,
+                        status,
+                        adapter_s3_uri,
+                        artifact_version,
+                        artifact_sha256
+                    )
+                    values ($1, $2, $3, 'succeeded', $4, 'v2', $5)
+                    """,
+                    job_id,
+                    version_id,
+                    style_user["model_id"],
+                    artifact_uri,
+                    "c" * 64,
+                ),
+            )
+
+            response = client.delete(
+                f"/api/v1/styles/{style_id}/versions/{version_id}",
+            )
+            assert response.status_code == 200
+
+            pending = async_run(
+                fetchrow(
+                    """
+                    select completed_at, attempt_count, last_error
+                    from artifact_cleanup_outbox
+                    where lora_id = $1
+                    """,
+                    version_id,
+                ),
+            )
+            assert pending is not None
+            assert pending["completed_at"] is None
+            assert pending["attempt_count"] == 1
+            assert "simulated prefix deletion failure" in pending["last_error"]
+
+            fake_storage.fail_prefix_delete = False
+            retry_trigger = create_style(
+                client,
+                model_id=style_user["model_id"],
+                name="Artifact Cleanup Retry Trigger",
+            )
+            retry_style_id = UUID(retry_trigger["style"]["id"])
+            retry_response = client.delete(f"/api/v1/styles/{retry_style_id}")
+            assert retry_response.status_code == 200
+
+            completed = async_run(
+                fetchrow(
+                    """
+                    select completed_at, attempt_count, last_error
+                    from artifact_cleanup_outbox
+                    where lora_id = $1
+                    """,
+                    version_id,
+                ),
+            )
+            assert completed is not None
+            assert completed["completed_at"] is not None
+            assert completed["attempt_count"] == 2
+            assert completed["last_error"] is None
     finally:
         clear_overrides()
 

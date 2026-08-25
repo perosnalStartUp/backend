@@ -23,6 +23,9 @@ class InferenceClient(Protocol):
         base_model: str,
         lora_name: str,
         lora_path: str,
+        lora_id: str,
+        artifact_version: str,
+        artifact_sha256: str,
         messages: list[dict[str, str]],
     ) -> VllmGenerationResult: ...
 
@@ -50,12 +53,19 @@ class HttpVllmClient:
         base_model: str,
         lora_name: str,
         lora_path: str,
+        lora_id: str,
+        artifact_version: str,
+        artifact_sha256: str,
         messages: list[dict[str, str]],
     ) -> VllmGenerationResult:
         if self.settings.vllm_runtime_lora_loading:
             await self._load_lora(
                 lora_name=lora_name,
                 lora_path=lora_path,
+                lora_id=lora_id,
+                artifact_version=artifact_version,
+                artifact_sha256=artifact_sha256,
+                model_id=base_model,
             )
         response = await self._request(
             method="POST",
@@ -90,15 +100,28 @@ class HttpVllmClient:
             ),
         )
 
-    async def _load_lora(self, *, lora_name: str, lora_path: str) -> None:
-        # vLLM loads adapters from its own filesystem namespace; the API server
-        # does not download or mount an adapter on the GPU host.
+    async def _load_lora(
+        self,
+        *,
+        lora_name: str,
+        lora_path: str,
+        lora_id: str,
+        artifact_version: str,
+        artifact_sha256: str,
+        model_id: str,
+    ) -> None:
+        # Adapter Manager validates the immutable S3 prefix, materializes the
+        # complete PEFT directory, and passes only its local path to vLLM.
         response = await self._request(
             method="POST",
             path="/v1/load_lora_adapter",
             json_body={
                 "lora_name": lora_name,
                 "lora_path": lora_path,
+                "loraId": lora_id,
+                "artifactVersion": artifact_version,
+                "artifactSha256": artifact_sha256,
+                "modelId": model_id,
             },
             allow_already_loaded=True,
         )

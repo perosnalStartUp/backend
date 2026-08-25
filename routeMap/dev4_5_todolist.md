@@ -216,17 +216,21 @@ Target object layout follows the AWS architecture docs:
 s3://<bucket>/
 ├── datasets/{user_id}/{dataset_id}/raw.jsonl
 ├── datasets/{user_id}/{dataset_id}/processed.jsonl
-├── adapters/{user_id}/{job_id}/adapter_config.json
-├── adapters/{user_id}/{job_id}/adapter_model.safetensors
-├── adapters/{user_id}/{job_id}/metadata.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/adapter_config.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/adapter_model.safetensors
+├── adapters/{user_id}/{job_id}/{artifact_version}/eval_metrics.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/artifact_manifest.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/READY
 ├── training-logs/{job_id}/stdout.log
 ├── training-logs/{job_id}/stderr.log
 ├── training-logs/{job_id}/metrics.json
 └── checkpoints/{job_id}/checkpoint-*/
 ```
 
-`adapters/{user_id}/{job_id}/` is the canonical adapter output prefix. Do not key adapter output by
-`adapter_id`; retried submissions for the same backend job must target the same prefix.
+`adapters/{user_id}/{job_id}/` is the queue's canonical parent output prefix. Training publishes one
+immutable `{artifact_version}/` child and callbacks the exact child URI, version, and manifest
+SHA-256. Do not key adapter output by `adapter_id`; retried submissions for the same backend job
+must reuse and verify the committed job outcome.
 
 ### Implemented Request Shape
 

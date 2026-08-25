@@ -166,6 +166,8 @@ display_version text not null
 lora_status text not null default 'created'
 description text nullable
 save_path text nullable
+artifact_version text nullable
+artifact_sha256 text nullable
 created_at timestamptz not null default now()
 updated_at timestamptz not null default now()
 ```
@@ -177,6 +179,8 @@ Constraints, indexes, and triggers:
 - `display_version` must not be blank.
 - `lora_status` must be `created`, `queued`, `running`, `succeeded`, `failed`, `canceled`, or
   `deleted`.
+- `artifact_version` and `artifact_sha256` are either both null or both present.
+- `artifact_sha256`, when present, is a lowercase 64-character SHA-256 hex value.
 - `(set_id, version)` is unique.
 - Indexes exist on `set_id`, `base_model_id`, and `lora_status`.
 - `trg_loras_updated_at` maintains `updated_at`.
@@ -193,7 +197,11 @@ chats n:1 loras
 
 Notes:
 
-- `save_path` points to the adapter artifact after successful training.
+- `save_path` stores one canonical immutable adapter **directory prefix**, never an individual
+  JSON or safetensors object:
+  `s3://<bucket>/adapters/{user_id}/{training_job_id}/{artifact_version}/`.
+- `artifact_sha256` is the SHA-256 of the exact published `artifact_manifest.json` bytes. Together,
+  `save_path`, `artifact_version`, and `artifact_sha256` are the stable identity passed to Working.
 - `display_version` is user-editable UI text such as `V1` / `V2`; `version` remains internal
   ordering.
 - A created, queued, running, failed, or canceled row may exist so frontend can show status and
@@ -276,6 +284,8 @@ ended_at timestamptz nullable
 instance_id text nullable
 dataset_s3_uri text nullable
 adapter_s3_uri text nullable
+artifact_version text nullable
+artifact_sha256 text nullable
 checkpoint_prefix text nullable
 metrics_path text nullable
 cancel_requested_at timestamptz nullable
@@ -285,6 +295,8 @@ Constraints and indexes:
 
 - `status` must be `queued`, `running`, `succeeded`, `failed`, or `canceled`.
 - `training_cost` must be nonnegative when present.
+- `artifact_version` and `artifact_sha256` are either both null or both present.
+- `artifact_sha256`, when present, is a lowercase 64-character SHA-256 hex value.
 - Indexes exist on `model_id`, `status`, and `last_heartbeat_at`.
 
 Relationships:
@@ -298,12 +310,53 @@ Notes:
 
 - Failed jobs should record `error_message`.
 - API/job code should keep submissions idempotent at the service layer.
-- `adapter_s3_uri` should point at `s3://<bucket>/adapters/{user_id}/{job_id}/`.
+- `adapter_s3_uri` points at the exact completed immutable version prefix:
+  `s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/`.
+- `adapterOutputPrefix` in the SQS request remains the parent
+  `s3://<bucket>/adapters/{user_id}/{job_id}/`; Training selects `artifact_version`, publishes
+  below that parent, and returns the exact final prefix in the successful callback.
 - `dataset_s3_uri` should point at `s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl`.
 - `gpu_job_id` is optional in the SQS + ASG design. The backend canonical job id is
   `training_jobs.id`; the SQS message and S3 adapter prefix are keyed from this id.
 
-### 2.7a `source_upload_batches`
+### 2.7a `artifact_cleanup_outbox`
+
+Durable cleanup work for a soft-deleted LoRA artifact. Database history remains, while the exact
+published S3 version prefix is removed asynchronously/retryably.
+
+SQL fields:
+
+```text
+id uuid PK
+lora_id uuid not null unique FK loras.id on delete cascade
+bucket_name text not null
+object_prefix text not null unique
+completed_at timestamptz nullable
+attempt_count integer not null default 0
+last_error text nullable
+created_at timestamptz not null default now()
+```
+
+Constraints and indexes:
+
+- `bucket_name` must not be blank.
+- `object_prefix` must match the scoped `adapters/.../` prefix shape and end with `/`.
+- Index exists on `completed_at` so pending work can be drained.
+
+Notes:
+
+- A delete request first validates the canonical bucket/user/job/version identity, records cleanup
+  work in the same database transaction as the logical delete, then attempts S3 cleanup.
+- Cleanup lists and deletes every object under that one exact immutable version prefix, including
+  `adapter_config.json`, `adapter_model.safetensors`, metrics, manifest, and `READY`.
+- A storage failure does not restore a deleted style/version. The outbox retains the error and is
+  retried by later delete traffic or the cleanup drain command.
+- For a versioned S3 bucket, request-time cleanup removes the current namespace. Terraform must
+  define the approved lifecycle for noncurrent versions and expired delete markers.
+- This table is only for trained adapter artifacts. Temporary source-object cleanup uses exact
+  object keys and must never delete the durable dataset prefix.
+
+### 2.7b `source_upload_batches`
 
 Presigned S3 upload staging batch. Its `id` is also the public `datasetId`.
 
@@ -323,7 +376,7 @@ Constraints and indexes:
 - `status` must be `presigned`, `completed`, or `error`.
 - Index exists on `user_id`.
 
-### 2.7b `source_upload_files`
+### 2.7c `source_upload_files`
 
 Historical per-object staging metadata created by the superseded presigned-upload flow. New
 multipart uploads write directly to `source_files` instead.
@@ -488,13 +541,18 @@ Rationale:
    capacity.
 8. On worker heartbeat through `POST /api/v1/internal/training-jobs/{jobId}/status`, backend updates
    `loras.lora_status='running'` and `training_jobs.status='running'`.
-9. On success, backend updates `loras.lora_status='succeeded'`, `loras.save_path`, and
-   `training_jobs.status='succeeded'`.
+9. On success, Training has already published a complete immutable directory under
+   `adapterOutputPrefix/{artifactVersion}/` and written `READY` last. Backend validates the exact
+   canonical prefix, then atomically stores `loras.save_path`, `artifact_version`, and
+   `artifact_sha256` on both `loras` and `training_jobs` while marking them `succeeded`.
 10. On failure, backend updates `loras.lora_status='failed'`, `training_jobs.status='failed'`, and
    `training_jobs.error_message`.
 11. On cancel, backend updates `loras.lora_status='canceled'` and
    `training_jobs.status='canceled'`.
 12. Source file content is deleted after success, failure, or cancel while metadata rows remain.
+13. Deleting a style/version remains a DB soft delete, but it also enqueues and attempts removal of
+    each exact final adapter version prefix. Cleanup is retryable through
+    `artifact_cleanup_outbox`; dataset prefixes are out of scope.
 
 ### 4.2 Create Workspace / Chat
 
@@ -527,3 +585,7 @@ Rationale:
 - No closed-source API should enter runtime generation.
 - No post-processing style rewriter model.
 - LoRA is the runtime artifact; uploaded source files are temporary training inputs in MVP.
+- A LoRA artifact is one immutable directory containing at minimum
+  `adapter_config.json`, `adapter_model.safetensors`, `eval_metrics.json`,
+  `artifact_manifest.json`, and `READY`. One DB URI identifies that directory; it is not one URI
+  per file.

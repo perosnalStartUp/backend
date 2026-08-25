@@ -72,8 +72,14 @@ def test_vllm_client_loads_lora_then_generates() -> None:
     result = asyncio.run(
         client.generate(
             base_model="base-model",
-            lora_name="lora-id",
-            lora_path="s3://bucket/adapters/job/",
+            lora_name="lora-00000000-0000-4000-8000-000000000003-aaaaaaaaaaaa",
+            lora_path=(
+                "s3://bucket/adapters/00000000-0000-4000-8000-000000000002/"
+                "00000000-0000-4000-8000-000000000001/v1/"
+            ),
+            lora_id="00000000-0000-4000-8000-000000000003",
+            artifact_version="v1",
+            artifact_sha256="a" * 64,
             messages=[{"role": "user", "content": "Hello"}],
         ),
     )
@@ -89,8 +95,15 @@ def test_vllm_client_loads_lora_then_generates() -> None:
                 "Authorization": "Bearer local-key",
             },
             "json": {
-                "lora_name": "lora-id",
-                "lora_path": "s3://bucket/adapters/job/",
+                "lora_name": "lora-00000000-0000-4000-8000-000000000003-aaaaaaaaaaaa",
+                "lora_path": (
+                    "s3://bucket/adapters/00000000-0000-4000-8000-000000000002/"
+                    "00000000-0000-4000-8000-000000000001/v1/"
+                ),
+                "loraId": "00000000-0000-4000-8000-000000000003",
+                "artifactVersion": "v1",
+                "artifactSha256": "a" * 64,
+                "modelId": "base-model",
             },
         },
         {
@@ -101,7 +114,7 @@ def test_vllm_client_loads_lora_then_generates() -> None:
                 "Authorization": "Bearer local-key",
             },
             "json": {
-                "model": "lora-id",
+                "model": "lora-00000000-0000-4000-8000-000000000003-aaaaaaaaaaaa",
                 "messages": [{"role": "user", "content": "Hello"}],
                 "max_tokens": 321,
                 "temperature": 0.2,
@@ -125,6 +138,9 @@ def test_vllm_client_accepts_already_loaded_adapter() -> None:
             base_model="base-model",
             lora_name="lora-id",
             lora_path="/adapters/lora-id",
+            lora_id="00000000-0000-4000-8000-000000000003",
+            artifact_version="v1",
+            artifact_sha256="a" * 64,
             messages=[{"role": "user", "content": "Hello"}],
         ),
     )
@@ -143,6 +159,9 @@ def test_vllm_client_maps_timeout_to_stable_error() -> None:
                 base_model="base-model",
                 lora_name="lora-id",
                 lora_path="/adapters/lora-id",
+                lora_id="00000000-0000-4000-8000-000000000003",
+                artifact_version="v1",
+                artifact_sha256="a" * 64,
                 messages=[{"role": "user", "content": "Hello"}],
             ),
         )

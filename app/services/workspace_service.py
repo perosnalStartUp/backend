@@ -174,7 +174,12 @@ class WorkspaceService:
                 "Chat LoRA was not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        if lora.lora_status != "succeeded" or not lora.save_path:
+        if (
+            lora.lora_status != "succeeded"
+            or not lora.save_path
+            or not lora.artifact_version
+            or not lora.artifact_sha256
+        ):
             raise AppError(
                 "LORA_NOT_READY",
                 "Chat LoRA is not ready for generation.",
@@ -221,10 +226,14 @@ class WorkspaceService:
         inference_messages.append({"role": "user", "content": normalized_content})
 
         try:
+            runtime_name = f"lora-{lora.id}-{lora.artifact_sha256[:12]}"
             result = await self.inference.generate(
                 base_model=model.provider_model_id or model.model_name,
-                lora_name=str(lora.id),
+                lora_name=runtime_name,
                 lora_path=lora.save_path,
+                lora_id=str(lora.id),
+                artifact_version=lora.artifact_version,
+                artifact_sha256=lora.artifact_sha256,
                 messages=inference_messages,
             )
             next_sequence = await self.messages.next_sequence_number(chat_id=chat.id)

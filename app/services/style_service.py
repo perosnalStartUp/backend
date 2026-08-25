@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
+from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.models.core import Lora, Model, SourceFile, TrainingJob, VoiceLoraSet
 from app.repositories.styles import StyleRepository, StyleSummaryRow
 from app.schemas.style import CreateStyleRequest, CreateStyleVersionRequest
+from app.services.adapter_artifacts import validate_adapter_artifact_location
+from app.services.aws_clients import ObjectStorageClient
 
 
 @dataclass(frozen=True)
@@ -26,9 +31,23 @@ class CreatedStyle:
     version: StyleVersionDetails
 
 
+@dataclass(frozen=True)
+class ArtifactCleanupSummary:
+    attempted: int
+    succeeded: int
+    failed: int
+
+
 class StyleService:
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        settings: Settings | None = None,
+        storage: ObjectStorageClient | None = None,
+    ) -> None:
         self.db = db
+        self.settings = settings
+        self.storage = storage
         self.styles = StyleRepository(db)
 
     async def list_base_models(self) -> list[Model]:
@@ -180,22 +199,81 @@ class StyleService:
         style_id: UUID,
         version_id: UUID,
     ) -> None:
+        await self.drain_artifact_cleanup_outbox()
         style = await self._get_owned_style(user_id=user_id, style_id=style_id)
-        await self._get_owned_version(user_id=user_id, style_id=style_id, version_id=version_id)
+        lora = await self._get_owned_version(
+            user_id=user_id,
+            style_id=style_id,
+            version_id=version_id,
+        )
         if style.active_lora_id == version_id:
             raise AppError(
                 "ACTIVE_STYLE_VERSION_CANNOT_BE_DELETED",
                 "Active style version cannot be deleted.",
                 status_code=status.HTTP_409_CONFLICT,
             )
+        cleanup_ids = await self._enqueue_artifact_cleanups(
+            user_id=user_id,
+            loras=[lora],
+        )
         await self.styles.soft_delete_version(version_id)
         await self.db.commit()
+        await self.drain_artifact_cleanup_outbox(cleanup_ids=cleanup_ids)
 
     async def delete_style(self, *, user_id: UUID, style_id: UUID) -> None:
+        await self.drain_artifact_cleanup_outbox()
         await self._get_owned_style(user_id=user_id, style_id=style_id)
+        versions = await self.styles.list_versions(style_id)
+        cleanup_ids = await self._enqueue_artifact_cleanups(
+            user_id=user_id,
+            loras=versions,
+        )
         await self.styles.soft_delete_style(style_id)
         await self.styles.soft_delete_versions_for_style(style_id)
         await self.db.commit()
+        await self.drain_artifact_cleanup_outbox(cleanup_ids=cleanup_ids)
+
+    async def drain_artifact_cleanup_outbox(
+        self,
+        *,
+        limit: int = 100,
+        cleanup_ids: list[UUID] | None = None,
+    ) -> ArtifactCleanupSummary:
+        cleanups = await self.styles.list_pending_artifact_cleanups(
+            limit=limit,
+            cleanup_ids=cleanup_ids,
+        )
+        succeeded = 0
+        failed = 0
+        for cleanup in cleanups:
+            try:
+                if self.storage is None:
+                    raise RuntimeError("AWS object storage client is not configured")
+                configured_bucket = self._require_artifact_bucket()
+                if cleanup.bucket_name != configured_bucket:
+                    raise RuntimeError("Artifact cleanup bucket no longer matches configuration")
+                await asyncio.to_thread(
+                    self.storage.delete_prefix,
+                    object_prefix=cleanup.object_prefix,
+                )
+            except Exception as exc:
+                failed += 1
+                await self.styles.mark_artifact_cleanup_failed(
+                    cleanup_id=cleanup.id,
+                    error=str(exc)[:1000],
+                )
+            else:
+                succeeded += 1
+                await self.styles.mark_artifact_cleanup_completed(
+                    cleanup_id=cleanup.id,
+                    completed_at=datetime.now(UTC),
+                )
+            await self.db.commit()
+        return ArtifactCleanupSummary(
+            attempted=len(cleanups),
+            succeeded=succeeded,
+            failed=failed,
+        )
 
     async def cancel_training_job(self, *, user_id: UUID, job_id: UUID) -> TrainingJob:
         result = await self.styles.get_training_job_for_user(job_id=job_id, user_id=user_id)
@@ -256,6 +334,54 @@ class StyleService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return lora
+
+    async def _enqueue_artifact_cleanups(
+        self,
+        *,
+        user_id: UUID,
+        loras: list[Lora],
+    ) -> list[UUID]:
+        artifact_loras = [lora for lora in loras if lora.save_path is not None]
+        if not artifact_loras:
+            return []
+        bucket = self._require_artifact_bucket()
+        jobs_by_lora = await self.styles.get_training_job_by_lora_ids(
+            [lora.id for lora in artifact_loras],
+        )
+        cleanup_ids: list[UUID] = []
+        for lora in artifact_loras:
+            job = jobs_by_lora.get(lora.id)
+            if job is None:
+                raise AppError(
+                    "ADAPTER_ARTIFACT_JOB_MISSING",
+                    "Adapter cleanup requires its originating training job.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            location = validate_adapter_artifact_location(
+                uri=lora.save_path,
+                artifact_version=lora.artifact_version,
+                artifact_sha256=lora.artifact_sha256,
+                expected_bucket=bucket,
+                user_id=user_id,
+                job_id=job.id,
+            )
+            cleanup = await self.styles.upsert_artifact_cleanup(
+                lora_id=lora.id,
+                bucket_name=location.bucket,
+                object_prefix=location.object_prefix,
+            )
+            cleanup_ids.append(cleanup.id)
+        return cleanup_ids
+
+    def _require_artifact_bucket(self) -> str:
+        bucket = self.settings.effective_s3_bucket if self.settings is not None else None
+        if bucket is None or not bucket.strip():
+            raise AppError(
+                "AWS_S3_BUCKET_NOT_CONFIGURED",
+                "AWS S3 bucket is not configured for adapter cleanup.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return bucket
 
     @staticmethod
     def _normalize_display_version(value: str | None, *, version_number: int) -> str:

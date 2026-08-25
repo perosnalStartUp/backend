@@ -148,6 +148,11 @@ class TrainingStatusCallbackRequest(BaseModel):
     instanceId: str | None = None
     progressPct: float | None = Field(default=None, ge=0, le=100)
     adapterS3Uri: str | None = None
+    artifactVersion: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+    )
+    artifactSha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     trainingLogPath: str | None = None
     metricsS3Uri: str | None = None
     errorMessage: str | None = None

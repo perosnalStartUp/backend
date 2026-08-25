@@ -4,12 +4,13 @@
 
 Before writing or modifying code, read these files in full:
 
-1. `ai/invariants.md` — hard rules, never violate these
-2. `ai/backend-architecture.md` — layering rules for this repo
-3. `ai/async-jobs.md` — training job queue rules
-4. `ai/api-contract.md` — response format and contract rules
-5. `ai/backend-context.md` — backend repo responsibilities, stack, and operational context
-6. For auth work, read `routeMap/AUTH_BACKEND_DEV_DOC.md`.
+1. `ai/project-background.md` — product goal, system boundary, implemented status, gaps, and roadmap
+2. `ai/invariants.md` — hard rules, never violate these
+3. `ai/backend-architecture.md` — layering rules for this repo
+4. `ai/async-jobs.md` — training job queue rules
+5. `ai/api-contract.md` — response format and contract rules
+6. `ai/backend-context.md` — backend repo responsibilities, stack, and operational context
+7. For auth work, read `routeMap/AUTH_BACKEND_DEV_DOC.md`.
 
 Auth doc read command:
 

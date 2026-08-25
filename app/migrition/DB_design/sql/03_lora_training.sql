@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS loras (
   lora_status text NOT NULL DEFAULT 'created',
   description text,
   save_path text,
+  artifact_version text,
+  artifact_sha256 text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
 
@@ -42,6 +44,10 @@ CREATE TABLE IF NOT EXISTS loras (
     CHECK (
       lora_status IN ('created', 'queued', 'running', 'succeeded', 'failed', 'canceled', 'deleted')
     ),
+  CONSTRAINT loras_artifact_identity_paired
+    CHECK ((artifact_version IS NULL) = (artifact_sha256 IS NULL)),
+  CONSTRAINT loras_artifact_sha256_valid
+    CHECK (artifact_sha256 IS NULL OR artifact_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT loras_set_version_unique UNIQUE (set_id, version)
 );
 
@@ -144,16 +150,41 @@ CREATE TABLE IF NOT EXISTS training_jobs (
   instance_id text,
   dataset_s3_uri text,
   adapter_s3_uri text,
+  artifact_version text,
+  artifact_sha256 text,
   checkpoint_prefix text,
   metrics_path text,
   cancel_requested_at timestamptz,
 
   CONSTRAINT training_jobs_status_valid
     CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'canceled')),
-  CONSTRAINT training_jobs_cost_nonnegative CHECK (training_cost IS NULL OR training_cost >= 0)
+  CONSTRAINT training_jobs_cost_nonnegative CHECK (training_cost IS NULL OR training_cost >= 0),
+  CONSTRAINT training_jobs_artifact_identity_paired
+    CHECK ((artifact_version IS NULL) = (artifact_sha256 IS NULL)),
+  CONSTRAINT training_jobs_artifact_sha256_valid
+    CHECK (artifact_sha256 IS NULL OR artifact_sha256 ~ '^[0-9a-f]{64}$')
 );
 
 CREATE INDEX IF NOT EXISTS idx_training_jobs_model_id ON training_jobs(model_id);
 CREATE INDEX IF NOT EXISTS idx_training_jobs_status ON training_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_training_jobs_last_heartbeat_at
   ON training_jobs(last_heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS artifact_cleanup_outbox (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  lora_id uuid NOT NULL UNIQUE REFERENCES loras(id) ON DELETE CASCADE,
+  bucket_name text NOT NULL,
+  object_prefix text NOT NULL UNIQUE,
+  completed_at timestamptz,
+  attempt_count integer NOT NULL DEFAULT 0,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+
+  CONSTRAINT artifact_cleanup_outbox_bucket_not_blank
+    CHECK (length(trim(bucket_name)) > 0),
+  CONSTRAINT artifact_cleanup_outbox_prefix_scoped
+    CHECK (object_prefix LIKE 'adapters/%/')
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifact_cleanup_outbox_completed_at
+  ON artifact_cleanup_outbox(completed_at);

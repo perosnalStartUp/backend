@@ -148,7 +148,7 @@ def run_flow() -> dict[str, object]:
                     json={"status": "running", "instanceId": "i-local-e2e"},
                 ),
             )
-            adapter_uri = f"s3://local-e2e-bucket/adapters/{user_id}/{job_id}/"
+            adapter_uri = f"s3://local-e2e-bucket/adapters/{user_id}/{job_id}/v1/"
             require_ok(
                 client.post(
                     f"/api/v1/internal/training-jobs/{job_id}/status",
@@ -157,6 +157,8 @@ def run_flow() -> dict[str, object]:
                         "status": "succeeded",
                         "instanceId": "i-local-e2e",
                         "adapterS3Uri": adapter_uri,
+                        "artifactVersion": "v1",
+                        "artifactSha256": "a" * 64,
                     },
                 ),
             )
@@ -196,8 +198,12 @@ def run_flow() -> dict[str, object]:
         assert len(vllm_state["loadedAdapters"]) == 1  # type: ignore[arg-type]
         assert len(vllm_state["chatRequests"]) == 1  # type: ignore[arg-type]
         assert vllm_state["loadedAdapters"][0] == {  # type: ignore[index]
-            "lora_name": version_id,
+            "lora_name": f"lora-{version_id}-{'a' * 12}",
             "lora_path": adapter_uri,
+            "loraId": version_id,
+            "artifactVersion": "v1",
+            "artifactSha256": "a" * 64,
+            "modelId": f"local-e2e-model-{run_id.hex}",
         }
         assert len(messages) == 2  # type: ignore[arg-type]
         return {

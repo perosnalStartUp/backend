@@ -99,16 +99,21 @@ class TrainingRepository:
             ),
         )
 
-    async def get_training_job(self, *, job_id: UUID) -> tuple[TrainingJob, Lora] | None:
+    async def get_training_job(
+        self,
+        *,
+        job_id: UUID,
+    ) -> tuple[TrainingJob, Lora, VoiceLoraSet] | None:
         result = await self.session.execute(
-            select(TrainingJob, Lora)
+            select(TrainingJob, Lora, VoiceLoraSet)
             .join(Lora, Lora.id == TrainingJob.lora_id)
+            .join(VoiceLoraSet, VoiceLoraSet.id == Lora.set_id)
             .where(TrainingJob.id == job_id),
         )
         row = result.one_or_none()
         if row is None:
             return None
-        return row[0], row[1]
+        return row[0], row[1], row[2]
 
     async def list_source_files_for_lora(self, *, lora_id: UUID) -> list[SourceFile]:
         result = await self.session.execute(
@@ -135,8 +140,13 @@ class TrainingRepository:
         return [
             object_key
             for object_key in result.scalars().all()
-            if object_key is not None and object_key.startswith("datasets/")
+            if object_key is not None and self._is_temporary_source_object_key(object_key)
         ]
+
+    @staticmethod
+    def _is_temporary_source_object_key(object_key: str) -> bool:
+        parts = object_key.split("/")
+        return len(parts) == 6 and parts[0] == "datasets" and parts[3] == "source" and all(parts)
 
     async def mark_source_objects_deleted(
         self,
@@ -214,12 +224,21 @@ class TrainingRepository:
                 error_message=None,
                 dataset_s3_uri=dataset_s3_uri,
                 adapter_s3_uri=adapter_s3_uri,
+                artifact_version=None,
+                artifact_sha256=None,
                 checkpoint_prefix=checkpoint_prefix,
                 training_log_path=training_log_path,
             ),
         )
         await self.session.execute(
-            update(Lora).where(Lora.id == lora_id).values(lora_status="queued"),
+            update(Lora)
+            .where(Lora.id == lora_id)
+            .values(
+                lora_status="queued",
+                save_path=None,
+                artifact_version=None,
+                artifact_sha256=None,
+            ),
         )
 
     async def set_lora_status(self, *, lora_id: UUID, status: str, save_path: str | None) -> None:
@@ -263,6 +282,8 @@ class TrainingRepository:
         now: datetime,
         instance_id: str | None,
         adapter_s3_uri: str | None,
+        artifact_version: str | None,
+        artifact_sha256: str | None,
         training_log_path: str | None,
         metrics_path: str | None,
         error_message: str | None,
@@ -276,6 +297,10 @@ class TrainingRepository:
             values["instance_id"] = instance_id
         if adapter_s3_uri is not None:
             values["adapter_s3_uri"] = adapter_s3_uri
+        if artifact_version is not None:
+            values["artifact_version"] = artifact_version
+        if artifact_sha256 is not None:
+            values["artifact_sha256"] = artifact_sha256
         if training_log_path is not None:
             values["training_log_path"] = training_log_path
         if metrics_path is not None:
@@ -285,8 +310,15 @@ class TrainingRepository:
         await self.session.execute(
             update(TrainingJob).where(TrainingJob.id == job_id).values(**values),
         )
-        await self.set_lora_status(
-            lora_id=lora_id,
-            status=status,
-            save_path=adapter_s3_uri if status == "succeeded" else None,
+        lora_values: dict[str, object] = {"lora_status": status}
+        if status == "succeeded":
+            lora_values.update(
+                {
+                    "save_path": adapter_s3_uri,
+                    "artifact_version": artifact_version,
+                    "artifact_sha256": artifact_sha256,
+                },
+            )
+        await self.session.execute(
+            update(Lora).where(Lora.id == lora_id).values(**lora_values),
         )

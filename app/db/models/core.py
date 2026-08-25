@@ -144,6 +144,14 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "('created', 'queued', 'running', 'succeeded', 'failed', 'canceled', 'deleted')",
             name="loras_status_valid",
         ),
+        CheckConstraint(
+            "(artifact_version IS NULL) = (artifact_sha256 IS NULL)",
+            name="loras_artifact_identity_paired",
+        ),
+        CheckConstraint(
+            "artifact_sha256 IS NULL OR artifact_sha256 ~ '^[0-9a-f]{64}$'",
+            name="loras_artifact_sha256_valid",
+        ),
         UniqueConstraint("set_id", "version", name="loras_set_version_unique"),
     )
 
@@ -173,6 +181,8 @@ class Lora(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     constraints: Mapped[str | None] = mapped_column(Text)
     remarks: Mapped[str | None] = mapped_column(Text)
     save_path: Mapped[str | None] = mapped_column(Text)
+    artifact_version: Mapped[str | None] = mapped_column(Text)
+    artifact_sha256: Mapped[str | None] = mapped_column(Text)
 
 
 class SourceFileList(Base, UUIDPrimaryKeyMixin):
@@ -312,6 +322,14 @@ class TrainingJob(Base, UUIDPrimaryKeyMixin):
             "training_cost IS NULL OR training_cost >= 0",
             name="training_jobs_cost_nonnegative",
         ),
+        CheckConstraint(
+            "(artifact_version IS NULL) = (artifact_sha256 IS NULL)",
+            name="training_jobs_artifact_identity_paired",
+        ),
+        CheckConstraint(
+            "artifact_sha256 IS NULL OR artifact_sha256 ~ '^[0-9a-f]{64}$'",
+            name="training_jobs_artifact_sha256_valid",
+        ),
     )
 
     lora_id: Mapped[UUID] = mapped_column(
@@ -346,6 +364,8 @@ class TrainingJob(Base, UUIDPrimaryKeyMixin):
     instance_id: Mapped[str | None] = mapped_column(Text)
     dataset_s3_uri: Mapped[str | None] = mapped_column(Text)
     adapter_s3_uri: Mapped[str | None] = mapped_column(Text)
+    artifact_version: Mapped[str | None] = mapped_column(Text)
+    artifact_sha256: Mapped[str | None] = mapped_column(Text)
     checkpoint_prefix: Mapped[str | None] = mapped_column(Text)
     metrics_path: Mapped[str | None] = mapped_column(Text)
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -362,6 +382,37 @@ class TrainingOutbox(Base, UUIDPrimaryKeyMixin):
     )
     message_body: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class ArtifactCleanupOutbox(Base, UUIDPrimaryKeyMixin):
+    __tablename__ = "artifact_cleanup_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "length(trim(bucket_name)) > 0",
+            name="artifact_cleanup_outbox_bucket_not_blank",
+        ),
+        CheckConstraint(
+            "object_prefix LIKE 'adapters/%/'",
+            name="artifact_cleanup_outbox_prefix_scoped",
+        ),
+    )
+
+    lora_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("loras.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    bucket_name: Mapped[str] = mapped_column(Text, nullable=False)
+    object_prefix: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

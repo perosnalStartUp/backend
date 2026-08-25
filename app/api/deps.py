@@ -52,9 +52,10 @@ def get_account_service(
 
 def get_style_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> StyleService:
-    """Build style/version metadata operations backed only by PostgreSQL."""
-    return StyleService(db)
+    """Build style/version operations plus durable adapter-prefix cleanup."""
+    return StyleService(db, settings, Boto3S3StorageClient(settings))
 
 
 def get_source_upload_service(

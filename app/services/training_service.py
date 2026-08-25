@@ -14,6 +14,10 @@ from app.core.source_limits import MAX_TRAINING_SOURCE_BYTES, MIN_TRAINING_SOURC
 from app.db.models.core import TrainingJob
 from app.repositories.training import TrainingRepository
 from app.schemas.style import SubmitTrainingJobRequest, TrainingStatusCallbackRequest
+from app.services.adapter_artifacts import (
+    AdapterArtifactLocation,
+    validate_adapter_artifact_location,
+)
 from app.services.aws_clients import ObjectStorageClient, TrainingQueueClient
 
 TERMINAL_JOB_STATUSES = {"succeeded", "failed", "canceled"}
@@ -47,7 +51,9 @@ class TrainingService:
     * cancellation is DB-cooperative until the worker control contract is added;
     * automatic outbox draining is not scheduled, so a failed publish is retried
       when the client resubmits the same training API;
-    * the worker must upload the adapter and return ``adapterS3Uri`` on success.
+    * the worker must publish a complete immutable adapter directory and return
+      ``adapterS3Uri``, ``artifactVersion``, and the exact manifest-byte
+      ``artifactSha256`` on success.
     """
 
     def __init__(
@@ -137,8 +143,7 @@ class TrainingService:
             for source_file in source_files
         ]
         dataset_ids = {
-            self._dataset_id_from_object_key(object_key)
-            for object_key in source_object_keys
+            self._dataset_id_from_object_key(object_key) for object_key in source_object_keys
         }
         if len(dataset_ids) != 1:
             raise AppError(
@@ -227,10 +232,17 @@ class TrainingService:
                 "Training job was not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        job, lora = row
+        job, lora, style = row
+        artifact = self._validate_callback_artifact(
+            job_id=job.id,
+            user_id=style.user_id,
+            payload=payload,
+        )
         now = datetime.now(UTC)
         if job.status in TERMINAL_JOB_STATUSES:
             if job.status == payload.status:
+                if payload.status == "succeeded":
+                    self._validate_duplicate_success(job=job, artifact=artifact)
                 # A cooperative cancel request marks the DB job canceled before
                 # the worker acknowledges it. The matching worker callback is
                 # still responsible for terminal source-object cleanup.
@@ -264,6 +276,8 @@ class TrainingService:
                 now=now,
                 instance_id=payload.instanceId,
                 adapter_s3_uri=payload.adapterS3Uri,
+                artifact_version=payload.artifactVersion,
+                artifact_sha256=payload.artifactSha256,
                 training_log_path=payload.trainingLogPath,
                 metrics_path=payload.metricsS3Uri,
                 error_message=payload.errorMessage,
@@ -382,10 +396,12 @@ class TrainingService:
 
     @staticmethod
     def _validate_callback_payload(payload: TrainingStatusCallbackRequest) -> None:
-        if payload.status == "succeeded" and not payload.adapterS3Uri:
+        if payload.status == "succeeded" and (
+            not payload.adapterS3Uri or not payload.artifactVersion or not payload.artifactSha256
+        ):
             raise AppError(
-                "ADAPTER_S3_URI_REQUIRED",
-                "adapterS3Uri is required when status is succeeded.",
+                "ADAPTER_ARTIFACT_IDENTITY_REQUIRED",
+                "adapterS3Uri, artifactVersion, and artifactSha256 are required on success.",
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
         if payload.status == "failed" and not payload.errorMessage:
@@ -393,6 +409,51 @@ class TrainingService:
                 "ERROR_MESSAGE_REQUIRED",
                 "errorMessage is required when status is failed.",
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+    def _validate_callback_artifact(
+        self,
+        *,
+        job_id: UUID,
+        user_id: UUID,
+        payload: TrainingStatusCallbackRequest,
+    ) -> AdapterArtifactLocation | None:
+        if payload.status != "succeeded":
+            if (
+                payload.adapterS3Uri is not None
+                or payload.artifactVersion is not None
+                or payload.artifactSha256 is not None
+            ):
+                raise AppError(
+                    "ADAPTER_ARTIFACT_UNEXPECTED",
+                    "Adapter artifact fields are allowed only on a succeeded callback.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+            return None
+        return validate_adapter_artifact_location(
+            uri=payload.adapterS3Uri,
+            artifact_version=payload.artifactVersion,
+            artifact_sha256=payload.artifactSha256,
+            expected_bucket=self._require_bucket(),
+            user_id=user_id,
+            job_id=job_id,
+        )
+
+    @staticmethod
+    def _validate_duplicate_success(
+        *,
+        job: TrainingJob,
+        artifact: AdapterArtifactLocation | None,
+    ) -> None:
+        if artifact is None or (
+            job.adapter_s3_uri != artifact.uri
+            or job.artifact_version != artifact.artifact_version
+            or job.artifact_sha256 != artifact.artifact_sha256
+        ):
+            raise AppError(
+                "TRAINING_ARTIFACT_CONFLICT",
+                "Repeated success callback does not match the committed adapter artifact.",
+                status_code=status.HTTP_409_CONFLICT,
             )
 
     def _require_bucket(self) -> str:

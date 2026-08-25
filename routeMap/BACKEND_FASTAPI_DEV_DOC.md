@@ -1200,13 +1200,18 @@ Request body:
   "instanceId": "i-0123456789abcdef0",
   "progressPct": 42.5,
   "adapterS3Uri": null,
+  "artifactVersion": null,
+  "artifactSha256": null,
   "trainingLogPath": "s3://bucket/training-logs/job_uuid/stdout.log",
   "metricsS3Uri": "s3://bucket/training-logs/job_uuid/metrics.json",
   "errorMessage": null
 }
 ```
 
-`adapterS3Uri` is required when `status=succeeded`.
+`adapterS3Uri`, `artifactVersion`, and `artifactSha256` are all required when
+`status=succeeded`; all three are forbidden for non-success states. The URI is the exact immutable
+directory `s3://<bucket>/adapters/{userId}/{jobId}/{artifactVersion}/`, and
+`artifactSha256` is the lowercase SHA-256 of the exact `artifact_manifest.json` bytes.
 `errorMessage` is required when `status=failed`.
 
 状态迁移：
@@ -1225,8 +1230,9 @@ Backend 行为：
 3. 重复 terminal callback 直接返回 200；
 4. `running` 更新 `last_heartbeat_at`、`instance_id`、`training_jobs.status=running`、
    `loras.lora_status=running`；
-5. `succeeded` 更新 `training_jobs.status=succeeded`、`loras.lora_status=succeeded`、
-   `loras.save_path=adapterS3Uri`、`ended_at`；
+5. `succeeded` 先验证 bucket、user/job/version 和 manifest hash，再更新
+   `training_jobs.status=succeeded`、`loras.lora_status=succeeded`、两表的
+   `artifact_version/artifact_sha256`、`loras.save_path=adapterS3Uri`、`ended_at`；
 6. `failed` 更新 `training_jobs.status=failed`、`loras.lora_status=failed`、
    `error_message`、`ended_at`；
 7. `canceled` 更新 `training_jobs.status=canceled`、`loras.lora_status=canceled`、`ended_at`。
@@ -1257,7 +1263,7 @@ backend 行为：
 
 ## 10.19 删除 Style / Version
 
-删除采用软删除，不做物理删除。
+数据库记录采用软删除；已经发布的 S3 adapter 目录通过 durable cleanup outbox 清理。
 
 原因：
 
@@ -1271,6 +1277,13 @@ backend 行为：
 2. 删除 style：设置 `voice_lora_sets.set_status=deleted`；
 3. active version 不能直接删除，除非先切换 active version 或显式清空 active pointer；
 4. `deleted` version/style 不出现在普通选择器中，也不能用于 chat generation。
+5. 对每个已经成功发布的版本，校验并写入精确
+   `adapters/{userId}/{jobId}/{artifactVersion}/` cleanup work，然后尝试删除该前缀下全部
+   文件；失败保留在 outbox 中重试。
+6. adapter cleanup 不复用 terminal source cleanup，也绝不能删除
+   `datasets/{userId}/{datasetId}/`。
+7. 如果 bucket 开启 versioning，request-time `DeleteObjects` 只隐藏当前版本；Terraform
+   必须另行配置经过审查的 noncurrent-version/delete-marker lifecycle。
 
 ---
 
@@ -1364,14 +1377,20 @@ Current implementation deletes temporary S3 source objects when the internal cal
 Adapter / logs / checkpoints 必须按 AWS 文档固定格式写入：
 
 ```text
-s3://<bucket>/adapters/{user_id}/{job_id}/adapter_config.json
-s3://<bucket>/adapters/{user_id}/{job_id}/adapter_model.safetensors
-s3://<bucket>/adapters/{user_id}/{job_id}/metadata.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/adapter_config.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/adapter_model.safetensors
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/eval_metrics.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/artifact_manifest.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/READY
 s3://<bucket>/training-logs/{job_id}/stdout.log
 s3://<bucket>/training-logs/{job_id}/stderr.log
 s3://<bucket>/training-logs/{job_id}/metrics.json
 s3://<bucket>/checkpoints/{job_id}/checkpoint-*/
 ```
+
+`adapterOutputPrefix` only ends at `{job_id}/`. Training selects `artifact_version`, publishes a
+complete PEFT directory beneath it, and writes `READY` last. Backend stores the final directory URI,
+version, and manifest SHA-256 instead of separate paths for JSON and safetensors.
 
 Do not use Redis / `arq` / `rq` / `celery` for AWS production training dispatch. The confirmed
 queue is SQS and ASG scales from queue depth.
@@ -1569,3 +1588,55 @@ allow_headers=["*"]
 - 前端现在可以尽快联调；
 - backend 不会因为兼容当前不完整接口而把内部结构做坏；
 - 后续前端切到正式 `/api/v1` 时，迁移成本很低。
+
+---
+
+## 17. 开发记录
+
+### 2026-07-23T20:06:59-04:00 — 固化目录 Artifact、回调身份与删除语义
+
+Git context:
+
+- branch: `gpu_ec2_restricts`
+- base commit: `4c2c91a`
+- result: local working-tree changes; no commit, push, or PR created in this work
+
+Implemented:
+
+1. `loras` and `training_jobs` now persist `artifact_version` and `artifact_sha256` together with
+   the one final directory URI.
+2. Successful Training callbacks require and validate
+   `adapterS3Uri + artifactVersion + artifactSha256`; the URI must exactly match the configured
+   bucket and `adapters/{userId}/{jobId}/{artifactVersion}/`.
+   Repeating the exact committed success is idempotent; changing its immutable identity returns
+   `409 TRAINING_ARTIFACT_CONFLICT`.
+3. Backend generation derives `lora-<loraId>-<manifestHashPrefix>` and sends the complete immutable
+   identity to Working Adapter Manager.
+4. Style/version deletion remains a DB soft delete but records a durable
+   `artifact_cleanup_outbox` item and deletes only the validated final adapter version prefix.
+   Failed cleanup remains retryable through later delete traffic or
+   `scripts/drain_artifact_cleanup_outbox.py`.
+5. Temporary training-source cleanup remains exact-object deletion and is deliberately separate
+   from adapter-prefix cleanup; durable dataset prefixes are never adapter cleanup targets.
+6. Added Alembic revision `20260723_0005_adapter_artifact_identity` and synchronized the SQL/schema
+   and API design documents.
+
+Verification at this checkpoint:
+
+- Alembic upgrade `20260722_0004 -> 20260723_0005` completed against the configured local
+  PostgreSQL development database.
+- Targeted unit/contract run after the final callback-shape test: `19 passed`.
+- PostgreSQL style/workspace integration run after the migration: `9 passed`.
+- Full Backend suite after adding six durable-dataset deletion-boundary cases: `77 passed` with
+  14 existing/upstream deprecation warnings.
+- Local HTTP flow with fake S3/SQS/worker/vLLM passed using the versioned directory callback and
+  exact Working load identity; it persisted two messages and performed one load plus one
+  generation.
+- The first full-suite attempt inside the restricted sandbox produced 25 setup errors because
+  localhost PostgreSQL access was denied. Re-running the identical suite with approved local
+  database access passed the suite; the setup errors were environmental, not assertions.
+- A first cleanup-retry test reused one async SQLAlchemy session across separate event loops and
+  failed for that test-harness reason. The test was corrected to keep one client/event loop and
+  then passed; no production cleanup behavior was weakened.
+- Real AWS S3 deletion, GPU Training publication, and GPU Working load remain unverified and are
+  required before production use.

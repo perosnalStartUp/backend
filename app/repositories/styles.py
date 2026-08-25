@@ -8,6 +8,7 @@ from sqlalchemy import Select, case, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.core import (
+    ArtifactCleanupOutbox,
     Chat,
     Lora,
     Model,
@@ -204,6 +205,78 @@ class StyleRepository:
             select(TrainingJob).where(TrainingJob.lora_id.in_(lora_ids)),
         )
         return {job.lora_id: job for job in result.scalars().all()}
+
+    async def upsert_artifact_cleanup(
+        self,
+        *,
+        lora_id: UUID,
+        bucket_name: str,
+        object_prefix: str,
+    ) -> ArtifactCleanupOutbox:
+        result = await self.session.execute(
+            select(ArtifactCleanupOutbox).where(ArtifactCleanupOutbox.lora_id == lora_id),
+        )
+        cleanup = result.scalar_one_or_none()
+        if cleanup is None:
+            cleanup = ArtifactCleanupOutbox(
+                lora_id=lora_id,
+                bucket_name=bucket_name,
+                object_prefix=object_prefix,
+            )
+            self.session.add(cleanup)
+        else:
+            cleanup.bucket_name = bucket_name
+            cleanup.object_prefix = object_prefix
+            cleanup.completed_at = None
+            cleanup.last_error = None
+        await self.session.flush()
+        return cleanup
+
+    async def list_pending_artifact_cleanups(
+        self,
+        *,
+        limit: int,
+        cleanup_ids: list[UUID] | None = None,
+    ) -> list[ArtifactCleanupOutbox]:
+        statement = (
+            select(ArtifactCleanupOutbox)
+            .where(ArtifactCleanupOutbox.completed_at.is_(None))
+            .order_by(ArtifactCleanupOutbox.created_at, ArtifactCleanupOutbox.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        if cleanup_ids is not None:
+            if not cleanup_ids:
+                return []
+            statement = statement.where(ArtifactCleanupOutbox.id.in_(cleanup_ids))
+        result = await self.session.execute(statement)
+        return list(result.scalars().all())
+
+    async def mark_artifact_cleanup_completed(
+        self,
+        *,
+        cleanup_id: UUID,
+        completed_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(ArtifactCleanupOutbox)
+            .where(ArtifactCleanupOutbox.id == cleanup_id)
+            .values(
+                completed_at=completed_at,
+                attempt_count=ArtifactCleanupOutbox.attempt_count + 1,
+                last_error=None,
+            ),
+        )
+
+    async def mark_artifact_cleanup_failed(self, *, cleanup_id: UUID, error: str) -> None:
+        await self.session.execute(
+            update(ArtifactCleanupOutbox)
+            .where(ArtifactCleanupOutbox.id == cleanup_id)
+            .values(
+                attempt_count=ArtifactCleanupOutbox.attempt_count + 1,
+                last_error=error,
+            ),
+        )
 
     async def set_active_lora(self, *, style_id: UUID, lora_id: UUID) -> None:
         await self.session.execute(

@@ -114,15 +114,18 @@ def db_ids() -> Iterator[dict[str, UUID]]:
                 lora_name,
                 display_version,
                 lora_status,
-                save_path
+                save_path,
+                artifact_version,
+                artifact_sha256
             )
-            values ($1, $2, $3, 1, $4, $4, 'succeeded', $5)
+            values ($1, $2, $3, 1, $4, $4, 'succeeded', $5, 'v1', $6)
             """,
             ids["lora_id"],
             ids["set_id"],
             ids["model_id"],
             f"test-lora-{unique}",
-            f"s3://test/{unique}",
+            f"s3://test/adapters/{ids['user_id']}/{ids['lora_id']}/v1/",
+            "a" * 64,
         ),
     )
     try:
@@ -146,6 +149,9 @@ class FakeInferenceClient:
         base_model: str,
         lora_name: str,
         lora_path: str,
+        lora_id: str,
+        artifact_version: str,
+        artifact_sha256: str,
         messages: list[dict[str, str]],
     ) -> VllmGenerationResult:
         self.requests.append(
@@ -153,6 +159,9 @@ class FakeInferenceClient:
                 "base_model": base_model,
                 "lora_name": lora_name,
                 "lora_path": lora_path,
+                "lora_id": lora_id,
+                "artifact_version": artifact_version,
+                "artifact_sha256": artifact_sha256,
                 "messages": messages,
             },
         )
@@ -239,8 +248,12 @@ def test_projects_and_chats_work_against_dev_database(db_ids: dict[str, UUID]) -
             assert generate.status_code == 200
             assert generate.json()["data"]["content"] == "A warmer launch email."
             assert generate.json()["data"]["sequenceNumber"] == 4
-            assert inference.requests[0]["lora_name"] == str(db_ids["lora_id"])
-            assert inference.requests[0]["lora_path"] == f"s3://test/{db_ids['user_id'].hex}"
+            assert inference.requests[0]["lora_name"] == (f"lora-{db_ids['lora_id']}-{'a' * 12}")
+            assert inference.requests[0]["lora_path"] == (
+                f"s3://test/adapters/{db_ids['user_id']}/{db_ids['lora_id']}/v1/"
+            )
+            assert inference.requests[0]["artifact_version"] == "v1"
+            assert inference.requests[0]["artifact_sha256"] == "a" * 64
 
         stored_workspace_name = async_run(
             fetchval("select workspace_name from workspaces where id = $1", UUID(project["id"])),

@@ -853,13 +853,18 @@ Request:
   "instanceId": "i-0123456789abcdef0",
   "progressPct": 42.5,
   "adapterS3Uri": null,
+  "artifactVersion": null,
+  "artifactSha256": null,
   "trainingLogPath": "s3://bucket/training-logs/job_789/stdout.log",
   "metricsS3Uri": "s3://bucket/training-logs/job_789/metrics.json",
   "errorMessage": null
 }
 ```
 
-`adapterS3Uri` is required when `status=succeeded`.
+`adapterS3Uri`, `artifactVersion`, and `artifactSha256` are all required when
+`status=succeeded` and all forbidden for other states. The successful URI must be exactly
+`s3://<configured-bucket>/adapters/{userId}/{jobId}/{artifactVersion}/`;
+`artifactSha256` is the lowercase SHA-256 of the exact `artifact_manifest.json` bytes.
 `errorMessage` is required when `status=failed`.
 
 Response:
@@ -924,6 +929,9 @@ Rule:
 - if any chat references the version, do not physically delete the row because historical chats
   still need a stable model/style reference;
 - soft-deleted versions are hidden from normal selectors and cannot be activated or used for chat.
+- if the version has a committed artifact, backend durably enqueues deletion of its exact validated
+  immutable version prefix and attempts the S3 cleanup immediately; failure remains retryable and
+  does not change the logical-delete result.
 
 ### `DELETE /api/v1/styles/{styleId}`
 
@@ -933,6 +941,8 @@ Rule:
 - associated versions should be hidden from normal style/version lists;
 - physical deletion is not part of the MVP API because chats may reference historical LoRA
   versions through `chats.lora_id`.
+- each committed version artifact is cleaned through the same exact-prefix cleanup outbox. Dataset
+  prefixes and source metadata are not part of adapter cleanup.
 
 ## 5.7 Source Upload
 
@@ -968,14 +978,20 @@ AWS S3 layout is fixed:
 ```text
 s3://<bucket>/datasets/{user_id}/{dataset_id}/raw.jsonl
 s3://<bucket>/datasets/{user_id}/{dataset_id}/processed.jsonl
-s3://<bucket>/adapters/{user_id}/{job_id}/adapter_config.json
-s3://<bucket>/adapters/{user_id}/{job_id}/adapter_model.safetensors
-s3://<bucket>/adapters/{user_id}/{job_id}/metadata.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/adapter_config.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/adapter_model.safetensors
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/eval_metrics.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/artifact_manifest.json
+s3://<bucket>/adapters/{user_id}/{job_id}/{artifact_version}/READY
 s3://<bucket>/training-logs/{job_id}/stdout.log
 s3://<bucket>/training-logs/{job_id}/stderr.log
 s3://<bucket>/training-logs/{job_id}/metrics.json
 s3://<bucket>/checkpoints/{job_id}/checkpoint-*/
 ```
+
+`adapterOutputPrefix` is the job parent ending at `{job_id}/`. Training publishes an immutable
+child directory, uploads the payload and manifest first, and writes `READY` last. Backend stores one
+final directory URI plus its version and manifest hash; it does not add per-file DB path columns.
 
 ## 6. Mapping: Frontend Current Contract vs Recommended Backend Contract
 

@@ -32,6 +32,12 @@ class LocalObjectStorage:
         self.deleted_objects.append(object_key)
         self.objects.pop(object_key, None)
 
+    def delete_prefix(self, *, object_prefix: str) -> int:
+        keys = [key for key in self.objects if key.startswith(object_prefix)]
+        for key in keys:
+            self.objects.pop(key, None)
+        return len(keys)
+
 
 class LocalTrainingQueue:
     def __init__(self) -> None:

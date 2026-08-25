@@ -417,3 +417,24 @@ def test_training_status_callback_route_uses_internal_token_header() -> None:
     assert fake_training_service.callback_payload is not None
     assert fake_training_service.callback_payload["job_id"] == JOB_ID
     assert fake_training_service.callback_payload["callback_token"] == "callback-secret"
+
+
+def test_success_callback_rejects_invalid_artifact_hash_shape() -> None:
+    fake_training_service = FakeTrainingService()
+    app.dependency_overrides[get_training_service] = lambda: fake_training_service
+    client = TestClient(app)
+
+    response = client.post(
+        f"/api/v1/internal/training-jobs/{JOB_ID}/status",
+        headers={"X-Training-Callback-Token": "callback-secret"},
+        json={
+            "status": "succeeded",
+            "adapterS3Uri": f"s3://bucket/adapters/{USER_ID}/{JOB_ID}/v1/",
+            "artifactVersion": "v1",
+            "artifactSha256": "not-a-sha256",
+        },
+    )
+
+    clear_overrides()
+    assert response.status_code == 422
+    assert fake_training_service.callback_payload is None

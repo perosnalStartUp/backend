@@ -30,6 +30,8 @@ class ObjectStorageClient(Protocol):
 
     def delete_object(self, *, object_key: str) -> None: ...
 
+    def delete_prefix(self, *, object_prefix: str) -> int: ...
+
 
 class TrainingQueueClient(Protocol):
     """Minimal queue contract for publishing one JSON training-job message."""
@@ -77,6 +79,42 @@ class Boto3S3StorageClient:
             Bucket=self._bucket_name(),
             Key=object_key,
         )
+
+    def delete_prefix(self, *, object_prefix: str) -> int:
+        """Delete every object under one already-authorized canonical prefix."""
+        if not object_prefix or not object_prefix.endswith("/") or object_prefix == "/":
+            raise ValueError("S3 deletion prefix must be non-empty and end in /")
+        client = self._client()
+        deleted_count = 0
+        while True:
+            page = client.list_objects_v2(
+                Bucket=self._bucket_name(),
+                Prefix=object_prefix,
+                MaxKeys=1000,
+            )
+            keys = [
+                {"Key": str(item["Key"])}
+                for item in page.get("Contents", [])
+                if item.get("Key") is not None
+            ]
+            if not keys:
+                break
+            response = client.delete_objects(
+                Bucket=self._bucket_name(),
+                Delete={"Objects": keys, "Quiet": True},
+            )
+            errors = response.get("Errors") or []
+            if errors:
+                raise RuntimeError("S3 DeleteObjects reported one or more failures")
+            deleted_count += len(keys)
+        remaining = client.list_objects_v2(
+            Bucket=self._bucket_name(),
+            Prefix=object_prefix,
+            MaxKeys=1,
+        )
+        if remaining.get("KeyCount") or remaining.get("Contents"):
+            raise RuntimeError("S3 adapter prefix is not empty after deletion")
+        return deleted_count
 
     def _bucket_name(self) -> str:
         bucket = self.settings.effective_s3_bucket

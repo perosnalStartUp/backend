@@ -113,6 +113,8 @@ Request body:
   "instanceId": "i-0123456789abcdef0",
   "progressPct": 42.5,
   "adapterS3Uri": null,
+  "artifactVersion": null,
+  "artifactSha256": null,
   "trainingLogPath": "s3://bucket/training-logs/job_uuid/stdout.log",
   "metricsS3Uri": "s3://bucket/training-logs/job_uuid/metrics.json",
   "errorMessage": null
@@ -121,7 +123,9 @@ Request body:
 
 Rules:
 
-- `adapterS3Uri` is required when `status=succeeded`.
+- `adapterS3Uri`, `artifactVersion`, and `artifactSha256` are required when
+  `status=succeeded`; the URI is the exact immutable version directory and the
+  hash covers the exact published `artifact_manifest.json` bytes.
 - `errorMessage` is required when `status=failed`.
 - repeated terminal callbacks must be idempotent and return success after confirming stored state;
 - callback must require internal auth, for example a shared token or equivalent private mechanism.
@@ -134,9 +138,11 @@ The AWS object layout is fixed:
 s3://<bucket>/
 ├── datasets/{user_id}/{dataset_id}/raw.jsonl
 ├── datasets/{user_id}/{dataset_id}/processed.jsonl
-├── adapters/{user_id}/{job_id}/adapter_config.json
-├── adapters/{user_id}/{job_id}/adapter_model.safetensors
-├── adapters/{user_id}/{job_id}/metadata.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/adapter_config.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/adapter_model.safetensors
+├── adapters/{user_id}/{job_id}/{artifact_version}/eval_metrics.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/artifact_manifest.json
+├── adapters/{user_id}/{job_id}/{artifact_version}/READY
 ├── training-logs/{job_id}/stdout.log
 ├── training-logs/{job_id}/stderr.log
 ├── training-logs/{job_id}/metrics.json
@@ -146,8 +152,11 @@ s3://<bucket>/
 Important:
 
 - `datasets/{user_id}/{dataset_id}/processed.jsonl` is the training input URI passed to SQS.
-- `adapters/{user_id}/{job_id}/` is the canonical adapter output prefix.
+- `adapters/{user_id}/{job_id}/` is the queue's canonical parent output prefix; the successful
+  Artifact URI is its immutable `{artifact_version}/` child.
 - Adapter output is keyed by backend `job_id`, not `adapter_id`, so retries remain idempotent.
+- Backend stores the final directory URI, Artifact version, and manifest SHA-256 rather than a
+  separate DB path for each file.
 - Checkpoints can have lifecycle expiration.
 
 ## 5. API Contract Updates
